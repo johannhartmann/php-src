@@ -36,3 +36,6 @@
 
 # The phar has some binary
 /pear/install-pear-nozlib.phar binary
+
+# Patches applied to upstream sources keep their blank context lines.
+/Zend/Native/TPDE/EncodeGen/*.diff -whitespace
