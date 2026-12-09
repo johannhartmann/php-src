@@ -1,0 +1,565 @@
+diff --git a/Zend/zend.c b/Zend/zend.c
+index 4598fc6..e34b139 100644
+--- a/Zend/zend.c
++++ b/Zend/zend.c
+@@ -18,6 +18,7 @@
+ 
+ #include "zend.h"
+ #include "zend_extensions.h"
++#include "zend_suhosin.h"
+ #include "zend_modules.h"
+ #include "zend_constants.h"
+ #include "zend_list.h"
+@@ -1980,7 +1981,7 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
+ 
+ ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handle *file_handle)
+ {
+-	zend_op_array *op_array = zend_compile_file(file_handle, type);
++	zend_op_array *op_array = zend_suhosin_compile_file(file_handle, type);
+ 	if (file_handle->opened_path) {
+ 		zend_hash_add_empty_element(&EG(included_files), file_handle->opened_path);
+ 	}
+diff --git a/Zend/zend_compile.h b/Zend/zend_compile.h
+index cabf9a2..7cc08f7 100644
+--- a/Zend/zend_compile.h
++++ b/Zend/zend_compile.h
+@@ -421,6 +421,7 @@ typedef struct _zend_oparray_context {
+ /* Function body has a registered suhosin-ng entry check. |     |     |     */
+ #define ZEND_ACC2_SUHOSIN_CALL           (1u << 1) /*     |  X  |     |     */
+ #define ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT 2        /* 24-bit policy-local selector */
++#define ZEND_ACC2_SUHOSIN_FILE          (1u << 26) /*     |     |  X  |     */
+ 
+ #define ZEND_ACC_PPP_MASK  (ZEND_ACC_PUBLIC | ZEND_ACC_PROTECTED | ZEND_ACC_PRIVATE)
+ #define ZEND_ACC_PPP_SET_MASK  (ZEND_ACC_PUBLIC_SET | ZEND_ACC_PROTECTED_SET | ZEND_ACC_PRIVATE_SET)
+diff --git a/Zend/zend_execute.c b/Zend/zend_execute.c
+index 14dfc16..4a67f6b 100644
+--- a/Zend/zend_execute.c
++++ b/Zend/zend_execute.c
+@@ -5367,6 +5367,9 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
+ 				zend_file_handle file_handle;
+ 				zend_string *resolved_path;
+ 
++				if (!zend_suhosin_code_request(inc_filename, NULL, 0)) {
++					break;
++				}
+ 				resolved_path = zend_resolve_path(inc_filename);
+ 				if (EXPECTED(resolved_path)) {
+ 					if (zend_hash_exists(&EG(included_files), resolved_path)) {
+diff --git a/Zend/zend_extensions.c b/Zend/zend_extensions.c
+index 36deac6..8abea7a 100644
+--- a/Zend/zend_extensions.c
++++ b/Zend/zend_extensions.c
+@@ -221,6 +221,7 @@ void zend_startup_extensions(void)
+ }
+ 
+ static zend_suhosin_call_hooks suhosin_calls;
++static zend_suhosin_code_hooks suhosin_code;
+ static bool suhosin_registration_open;
+ 
+ static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *hooks,
+@@ -238,6 +239,21 @@ static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *ho
+ 	return SUCCESS;
+ }
+ 
++static zend_result zend_suhosin_register_code(const zend_suhosin_code_hooks *hooks,
++	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
++{
++	if (!suhosin_registration_open || suhosin_code.check || !hooks || hooks->size != sizeof(*hooks)
++			|| !hooks->check || !fingerprint) {
++		return FAILURE;
++	}
++	if (zend_add_system_entropy("suhosin-ng", "code-admission-v2", fingerprint,
++			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
++		return FAILURE;
++	}
++	suhosin_code = *hooks;
++	return SUCCESS;
++}
++
+ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
+ {
+ 	static const zend_suhosin_api api = {
+@@ -246,6 +262,18 @@ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
+ 		ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS,
+ 		zend_suhosin_register_calls,
+ 	};
++	static const zend_suhosin_code_api code_api = {
++		{
++			ZEND_SUHOSIN_CODE_API_VERSION,
++			sizeof(zend_suhosin_code_api),
++			ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS | ZEND_SUHOSIN_CAP_CODE_ADMISSION,
++			zend_suhosin_register_calls,
++		},
++		zend_suhosin_register_code,
++	};
++	if (version == code_api.base.version) {
++		return &code_api.base;
++	}
+ 	return version == api.version ? &api : NULL;
+ }
+ 
+@@ -254,8 +282,42 @@ ZEND_API bool zend_suhosin_calls_active(void)
+ 	return suhosin_calls.check != NULL;
+ }
+ 
++ZEND_API bool zend_suhosin_code_active(void)
++{
++	return suhosin_code.check != NULL;
++}
++
++ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t flags,
++	const zend_string *filename, const zend_file_handle *file)
++{
++	if (!suhosin_code.check) {
++		return true;
++	}
++	if (CG(compiler_options) & ZEND_COMPILE_PRELOAD) {
++		flags |= ZEND_SUHOSIN_CODE_PRELOAD;
++	}
++	if (CG(compiler_options) & ZEND_COMPILE_WITHOUT_EXECUTION) {
++		flags |= ZEND_SUHOSIN_CODE_PRECOMPILE;
++	}
++	if (file && file->primary_script) {
++		flags |= ZEND_SUHOSIN_CODE_PRIMARY;
++	}
++	const zend_suhosin_code_context context = { sizeof(context), phase, flags, filename, file };
++	const zend_object *pending = EG(exception);
++	if (suhosin_code.check(&context) == SUCCESS && EG(exception) == pending) {
++		return true;
++	}
++	if (!EG(exception) || EG(exception) == pending) {
++		if (!(flags & ZEND_SUHOSIN_CODE_SAPI_OPEN)) {
++			zend_throw_error(NULL, "PHP code entry denied by the registered code policy");
++		}
++	}
++	return false;
++}
++
+ void zend_suhosin_begin_registration(void)
+ {
++	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+ 	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+ 	suhosin_registration_open = true;
+ }
+@@ -310,6 +372,7 @@ bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *
+ 
+ void zend_shutdown_extensions(void)
+ {
++	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+ 	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+ 	suhosin_registration_open = false;
+ 	zend_llist_apply(&zend_extensions, (llist_apply_func_t) zend_extension_shutdown);
+diff --git a/Zend/zend_language_scanner.l b/Zend/zend_language_scanner.l
+index 60143bc..2c69376 100644
+--- a/Zend/zend_language_scanner.l
++++ b/Zend/zend_language_scanner.l
+@@ -37,6 +37,7 @@
+ #include "zend_alloc.h"
+ #include <zend_language_parser.h>
+ #include "zend_compile.h"
++#include "zend_suhosin.h"
+ #include "zend_language_scanner.h"
+ #include "zend_highlight.h"
+ #include "zend_constants.h"
+@@ -651,13 +652,27 @@ static zend_op_array *zend_compile(zend_function_type type)
+ 	return op_array;
+ }
+ 
++static zend_result open_file_for_compilation(zend_file_handle *file)
++{
++	if (UNEXPECTED(zend_suhosin_code_active())) {
++		if (file->type == ZEND_HANDLE_FILENAME && zend_stream_open(file) == FAILURE) {
++			return FAILURE;
++		}
++		const zend_string *filename = file->opened_path ? file->opened_path : file->filename;
++		if (!zend_suhosin_code_check(ZEND_SUHOSIN_FILE_OPENED, 0, filename, file)) {
++			return FAILURE;
++		}
++	}
++	return open_file_for_scanning(file);
++}
++
+ ZEND_API zend_op_array *compile_file(zend_file_handle *file_handle, int type)
+ {
+ 	zend_lex_state original_lex_state;
+ 	zend_op_array *op_array = NULL;
+ 	zend_save_lexical_state(&original_lex_state);
+ 
+-	if (open_file_for_scanning(file_handle)==FAILURE) {
++	if (open_file_for_compilation(file_handle) == FAILURE) {
+ 		if (!EG(exception)) {
+ 			if (type==ZEND_REQUIRE) {
+ 				zend_message_dispatcher(ZMSG_FAILED_REQUIRE_FOPEN, ZSTR_VAL(file_handle->filename));
+@@ -672,6 +687,9 @@ ZEND_API zend_op_array *compile_file(zend_file_handle *file_handle, int type)
+ 		}
+ 
+ 		op_array = zend_compile(ZEND_USER_FUNCTION);
++		if (op_array && UNEXPECTED(zend_suhosin_code_active())) {
++			op_array->fn_flags2 |= ZEND_ACC2_SUHOSIN_FILE;
++		}
+ 
+ 		if (!orig_record_errors) {
+ 			zend_emit_recorded_errors();
+@@ -744,7 +762,7 @@ zend_op_array *compile_filename(int type, zend_string *filename)
+ 
+ 	zend_stream_init_filename_ex(&file_handle, filename);
+ 
+-	retval = zend_compile_file(&file_handle, type);
++	retval = zend_suhosin_compile_file(&file_handle, type);
+ 	if (retval && file_handle.handle.stream.handle) {
+ 		if (!file_handle.opened_path) {
+ 			file_handle.opened_path = opened_path = zend_string_copy(filename);
+@@ -833,6 +851,10 @@ zend_op_array *compile_string(zend_string *source_string, const char *filename,
+ 	zval tmp;
+ 	zend_string *filename_str;
+ 
++	if (UNEXPECTED(zend_suhosin_code_active())
++			&& !zend_suhosin_code_check(ZEND_SUHOSIN_STRING_REQUEST, 0, NULL, NULL)) {
++		return NULL;
++	}
+ 	if (ZSTR_LEN(source_string) == 0) {
+ 		return NULL;
+ 	}
+@@ -856,7 +878,10 @@ zend_op_array *compile_string(zend_string *source_string, const char *filename,
+ 			break;
+ 	}
+ 
+-	op_array = zend_compile(ZEND_EVAL_CODE);
++	if (EXPECTED(!zend_suhosin_code_active())
++			|| zend_suhosin_code_check(ZEND_SUHOSIN_STRING_COMPILE, 0, NULL, NULL)) {
++		op_array = zend_compile(ZEND_EVAL_CODE);
++	}
+ 
+ 	zend_restore_lexical_state(&original_lex_state);
+ 	zval_ptr_dtor(&tmp);
+diff --git a/Zend/zend_suhosin.h b/Zend/zend_suhosin.h
+index 618c2fe..311fbae 100644
+--- a/Zend/zend_suhosin.h
++++ b/Zend/zend_suhosin.h
+@@ -17,6 +17,24 @@
+ 
+ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version);
+ ZEND_API bool zend_suhosin_calls_active(void);
++ZEND_API bool zend_suhosin_code_active(void);
++ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t flags,
++	const zend_string *filename, const zend_file_handle *file);
++
++static zend_always_inline bool zend_suhosin_code_request(
++	const zend_string *filename, const zend_file_handle *file, uint32_t flags)
++{
++	return EXPECTED(!zend_suhosin_code_active())
++		|| zend_suhosin_code_check(ZEND_SUHOSIN_FILE_REQUEST, flags, filename, file);
++}
++
++static zend_always_inline zend_op_array *zend_suhosin_compile_file(zend_file_handle *file, int type)
++{
++	if (!zend_suhosin_code_request(file->filename, file, 0)) {
++		return NULL;
++	}
++	return zend_compile_file(file, type);
++}
+ ZEND_API void zend_suhosin_discard_pending_call(zend_execute_data *call);
+ 
+ void zend_suhosin_begin_registration(void);
+diff --git a/Zend/zend_suhosin_abi.h b/Zend/zend_suhosin_abi.h
+index 046c707..83f0054 100644
+--- a/Zend/zend_suhosin_abi.h
++++ b/Zend/zend_suhosin_abi.h
+@@ -14,12 +14,15 @@
+ #define ZEND_SUHOSIN_ABI_H
+ 
+ #include "zend_compile.h"
++#include "zend_stream.h"
+ 
+ #define ZEND_SUHOSIN_API_VERSION 1
++#define ZEND_SUHOSIN_CODE_API_VERSION 2
+ #define ZEND_SUHOSIN_FINGERPRINT_SIZE 32
+ #define ZEND_SUHOSIN_MAX_CALL_SELECTOR 0xffffffu
+ #define ZEND_SUHOSIN_CAP_INTERPRETER_CALLS (1u << 0)
+ #define ZEND_SUHOSIN_CAP_JIT_CALLS         (1u << 1)
++#define ZEND_SUHOSIN_CAP_CODE_ADMISSION    (1u << 2)
+ 
+ typedef enum {
+ 	ZEND_SUHOSIN_CALL_ENTER = 0,
+@@ -52,4 +55,37 @@ typedef struct {
+ 		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+ } zend_suhosin_api;
+ 
++typedef enum {
++	ZEND_SUHOSIN_FILE_REQUEST,
++	ZEND_SUHOSIN_FILE_OPENED,
++	ZEND_SUHOSIN_FILE_CACHED,
++	ZEND_SUHOSIN_STRING_REQUEST,
++	ZEND_SUHOSIN_STRING_COMPILE,
++} zend_suhosin_code_phase;
++
++#define ZEND_SUHOSIN_CODE_PRIMARY    (1u << 0)
++#define ZEND_SUHOSIN_CODE_PRELOAD    (1u << 1)
++#define ZEND_SUHOSIN_CODE_PRECOMPILE (1u << 2)
++#define ZEND_SUHOSIN_CODE_SAPI_OPEN  (1u << 3) /* Primary source before any executor frame. */
++
++typedef struct {
++	size_t size;
++	zend_suhosin_code_phase phase;
++	uint32_t flags;
++	const zend_string *filename;
++	const zend_file_handle *file;
++} zend_suhosin_code_context;
++
++typedef struct {
++	size_t size;
++	/* Context is borrowed. The policy may reject, but must not execute PHP code. */
++	zend_result (*check)(const zend_suhosin_code_context *context);
++} zend_suhosin_code_hooks;
++
++typedef struct {
++	zend_suhosin_api base;
++	zend_result (*register_code)(const zend_suhosin_code_hooks *hooks,
++		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
++} zend_suhosin_code_api;
++
+ #endif
+diff --git a/ext/opcache/ZendAccelerator.c b/ext/opcache/ZendAccelerator.c
+index 9330a85..17fcbc5 100644
+--- a/ext/opcache/ZendAccelerator.c
++++ b/ext/opcache/ZendAccelerator.c
+@@ -23,6 +23,7 @@
+ #include "zend_extensions.h"
+ #include "zend_compile.h"
+ #include "ZendAccelerator.h"
++#include "zend_suhosin.h"
+ #include "zend_modules.h"
+ #include "zend_operators.h"
+ #include "zend_persist.h"
+@@ -1609,7 +1610,7 @@ static zend_persistent_script *cache_script_in_file_cache(zend_persistent_script
+ 	return store_script_in_file_cache(new_persistent_script);
+ }
+ 
+-static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_script *new_persistent_script, zend_string *key, bool *from_shared_memory)
++static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_script *new_persistent_script, zend_string *key, bool *from_shared_memory, bool *reused)
+ {
+ 	zend_accel_hash_entry *bucket;
+ 	uint32_t memory_used;
+@@ -1644,6 +1645,9 @@ static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_scr
+ 			/* prefer the script already stored in SHM */
+ 			free_persistent_script(new_persistent_script, 1);
+ 			*from_shared_memory = true;
++			if (reused) {
++				*reused = true;
++			}
+ 			return existing_persistent_script;
+ #else
+ 			return new_persistent_script;
+@@ -2214,7 +2218,7 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
+ 	char *orig_file_cache = ZCG(accel_directives).file_cache;
+ 	/* Disable file_cache temporarily, as we can't guarantee consistency. */
+ 	ZCG(accel_directives).file_cache = NULL;
+-	new_persistent_script = cache_script_in_shared_memory(new_persistent_script, NULL, &from_shared_memory);
++	new_persistent_script = cache_script_in_shared_memory(new_persistent_script, NULL, &from_shared_memory, NULL);
+ 	ZCG(accel_directives).file_cache = orig_file_cache;
+ 	gc_enable(orig_gc_state);
+ 
+@@ -2235,6 +2239,19 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
+ }
+ 
+ /* zend_compile() replacement */
++static bool suhosin_admit_cached_script(const zend_persistent_script *script, const zend_file_handle *file)
++{
++	if (EXPECTED(!zend_suhosin_code_active())) {
++		return true;
++	}
++	const zend_op_array *op_array = &script->script.main_op_array;
++	if (!(op_array->fn_flags2 & ZEND_ACC2_SUHOSIN_FILE) || !script->script.filename
++			|| !op_array->filename || !zend_string_equals(op_array->filename, script->script.filename)) {
++		zend_error_noreturn(E_ERROR, "OPcache script lacks registered code policy provenance");
++	}
++	return zend_suhosin_code_check(ZEND_SUHOSIN_FILE_CACHED, 0, script->script.filename, file);
++}
++
+ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
+ {
+ 	zend_persistent_script *persistent_script = NULL;
+@@ -2342,6 +2359,10 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
+ 		persistent_script = NULL;
+ 	}
+ 
++	if (persistent_script && !suhosin_admit_cached_script(persistent_script, file_handle)) {
++		return NULL;
++	}
++
+ 	/* Make sure we only increase the currently running processes semaphore
+      * once each execution (this function can be called more than once on
+      * each execution)
+@@ -2413,6 +2434,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
+ 		HANDLE_BLOCK_INTERRUPTIONS();
+ 		SHM_UNPROTECT();
+ 
++		bool reused = false;
+ 		/* Try and cache the script and assume that it is returned from_shared_memory.
+ 		 * If it isn't compile_and_cache_file() changes the flag to 0
+ 		 */
+@@ -2425,7 +2447,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
+ 
+ 			/* See GH-17246: we disable GC so that user code cannot be executed during the optimizer run. */
+ 			bool orig_gc_state = gc_enable(false);
+-			persistent_script = cache_script_in_shared_memory(persistent_script, key, &from_shared_memory);
++			persistent_script = cache_script_in_shared_memory(persistent_script, key, &from_shared_memory, &reused);
+ 			gc_enable(orig_gc_state);
+ 		}
+ 
+@@ -2451,6 +2473,11 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
+ 		SHM_PROTECT();
+ 		HANDLE_UNBLOCK_INTERRUPTIONS();
+ 
++		if (reused && !suhosin_admit_cached_script(persistent_script, file_handle)) {
++			zend_free_recorded_errors();
++			return NULL;
++		}
++
+ 		/* We may have switched to an existing persistent script that was persisted in
+ 		 * the meantime. Make sure to use its warnings if available. */
+ 		if (ZCG(accel_directives).record_warnings) {
+@@ -3493,6 +3520,11 @@ static zend_result accel_post_startup(void)
+ 		}
+ 	}
+ 
++	if (UNEXPECTED(zend_suhosin_code_active())
++			&& (ZCG(accel_directives).file_cache || ZCG(accel_directives).file_cache_only)) {
++		zend_accel_error_noreturn(ACCEL_LOG_FATAL, "The registered PHP code policy does not support OPcache file cache");
++	}
++
+ /********************************************/
+ /* End of non-SHM dependent initializations */
+ /********************************************/
+@@ -4894,7 +4926,7 @@ static zend_result accel_preload(const char *config, bool in_child)
+ 		zend_op_array *op_array;
+ 
+ 		ret = SUCCESS;
+-		op_array = zend_compile_file(&file_handle, ZEND_REQUIRE);
++		op_array = zend_suhosin_compile_file(&file_handle, ZEND_REQUIRE);
+ 		if (file_handle.opened_path) {
+ 			zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path);
+ 		}
+@@ -5001,7 +5033,10 @@ static zend_result accel_preload(const char *config, bool in_child)
+ 			goto finish;
+ 		} zend_end_try();
+ 
+-		preload_remove_empty_includes();
++		/* Keep the runtime source request, even for an otherwise empty include. */
++		if (!zend_suhosin_code_active()) {
++			preload_remove_empty_includes();
++		}
+ 
+ 		script = create_persistent_script();
+ 		script->ping_auto_globals_mask = ping_auto_globals_mask;
+diff --git a/ext/opcache/zend_accelerator_module.c b/ext/opcache/zend_accelerator_module.c
+index aa8826e..dfedef9 100644
+--- a/ext/opcache/zend_accelerator_module.c
++++ b/ext/opcache/zend_accelerator_module.c
+@@ -24,6 +24,7 @@
+ #include "zend_API.h"
+ #include "zend_closures.h"
+ #include "zend_extensions.h"
++#include "zend_suhosin.h"
+ #include "zend_modules.h"
+ #include "zend_shared_alloc.h"
+ #include "zend_accelerator_blacklist.h"
+@@ -990,6 +991,9 @@ ZEND_FUNCTION(opcache_compile_file)
+ 		RETURN_FALSE;
+ 	}
+ 
++	if (!zend_suhosin_code_request(script_name, NULL, ZEND_SUHOSIN_CODE_PRECOMPILE)) {
++		RETURN_THROWS();
++	}
+ 	zend_stream_init_filename_ex(&handle, script_name);
+ 
+ 	orig_execute_data = EG(current_execute_data);
+diff --git a/ext/phar/phar_object.c b/ext/phar/phar_object.c
+index 9d3bd84..3cb335c 100644
+--- a/ext/phar/phar_object.c
++++ b/ext/phar/phar_object.c
+@@ -24,6 +24,7 @@
+ #include "ext/standard/php_var.h"
+ #include "main/SAPI.h"
+ #include "zend_exceptions.h"
++#include "zend_suhosin.h"
+ #include "zend_interfaces.h"
+ 
+ static zend_class_entry *phar_ce_archive;
+@@ -262,7 +263,7 @@ static phar_action_status phar_file_action(phar_archive_data *phar, phar_entry_i
+ 					}
+ 				}
+ 
+-				new_op_array = zend_compile_file(&file_handle, ZEND_REQUIRE);
++				new_op_array = zend_suhosin_compile_file(&file_handle, ZEND_REQUIRE);
+ 
+ 				if (!new_op_array) {
+ 					zend_hash_str_del(&EG(included_files), name, name_len);
+diff --git a/ext/spl/php_spl.c b/ext/spl/php_spl.c
+index a3b0bfb..fb5a93c 100644
+--- a/ext/spl/php_spl.c
++++ b/ext/spl/php_spl.c
+@@ -19,6 +19,7 @@
+ #include "php_spl.h"
+ #include "php_spl_arginfo.h"
+ #include "zend_autoload.h"
++#include "zend_suhosin.h"
+ #include "zend_exceptions.h"
+ #include "zend_interfaces.h"
+ #include "php.h"
+@@ -271,7 +272,8 @@ static bool spl_autoload(zend_string *lc_name, const char *ext, size_t ext_len)
+ 
+ 	bool ret = false;
+ 	zend_stream_init_filename_ex(&file_handle, class_file);
+-	if (php_stream_open_for_zend_ex(&file_handle, USE_PATH|STREAM_OPEN_FOR_INCLUDE) == SUCCESS) {
++	if (zend_suhosin_code_request(class_file, &file_handle, 0)
++			&& php_stream_open_for_zend_ex(&file_handle, USE_PATH|STREAM_OPEN_FOR_INCLUDE) == SUCCESS) {
+ 		zend_string *opened_path;
+ 		if (!file_handle.opened_path) {
+ 			file_handle.opened_path = zend_string_copy(class_file);
+diff --git a/main/fopen_wrappers.c b/main/fopen_wrappers.c
+index d2ec63f..fd113a2 100644
+--- a/main/fopen_wrappers.c
++++ b/main/fopen_wrappers.c
+@@ -35,6 +35,7 @@
+ #include "ext/standard/head.h"
+ #include "ext/standard/php_standard.h"
+ #include "zend_compile.h"
++#include "zend_suhosin.h"
+ #include "php_network.h"
+ #include "zend_smart_str.h"
+ 
+@@ -465,7 +466,9 @@ PHPAPI int php_fopen_primary_script(zend_file_handle *file_handle)
+ 	}
+ 
+ 
+-	if (filename) {
++	bool denied = filename && !zend_suhosin_code_request(filename, NULL,
++		ZEND_SUHOSIN_CODE_PRIMARY | ZEND_SUHOSIN_CODE_SAPI_OPEN);
++	if (filename && !denied) {
+ 		resolved_path = zend_resolve_path(filename);
+ 	}
+ 
+@@ -481,6 +484,9 @@ PHPAPI int php_fopen_primary_script(zend_file_handle *file_handle)
+ 			efree(SG(request_info).path_translated);
+ 			SG(request_info).path_translated = NULL;
+ 		}
++		if (denied) {
++			errno = EACCES;
++		}
+ 		return FAILURE;
+ 	}
+ 	zend_string_release_ex(resolved_path, 0);
+diff --git a/main/main.c b/main/main.c
+index 6af7da8..a0d9b68 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -2772,7 +2772,7 @@ PHPAPI zend_result php_lint_script(zend_file_handle *file)
+ 	zend_result retval = FAILURE;
+ 
+ 	zend_try {
+-		op_array = zend_compile_file(file, ZEND_INCLUDE);
++		op_array = zend_suhosin_compile_file(file, ZEND_INCLUDE);
+ 
+ 		if (op_array) {
+ 			destroy_op_array(op_array);

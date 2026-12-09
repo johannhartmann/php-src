@@ -1,0 +1,14 @@
+[Unit]
+Description=PHP-FPM with a sealed suhosin-ng deployment
+After=network.target
+
+[Service]
+Type=exec
+User=suhosin-ng
+Group=suhosin-ng
+RuntimeDirectory=suhosin-ng
+ExecStart=/opt/suhosin-ng/current/bin/suhosin-ng run /etc/suhosin-ng/deployment.json
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

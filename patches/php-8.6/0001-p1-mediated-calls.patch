@@ -1,0 +1,721 @@
+diff --git i/Zend/Optimizer/optimize_func_calls.c w/Zend/Optimizer/optimize_func_calls.c
+index 4275bdb..eeccf96 100644
+--- i/Zend/Optimizer/optimize_func_calls.c
++++ w/Zend/Optimizer/optimize_func_calls.c
+@@ -25,6 +25,7 @@
+ #include "zend_constants.h"
+ #include "zend_execute.h"
+ #include "zend_vm.h"
++#include "zend_suhosin.h"
+ 
+ typedef struct _optimizer_call_info {
+ 	zend_function *func;
+@@ -81,6 +82,7 @@ static void zend_try_inline_call(zend_op_array *op_array, const zend_op *fcall,
+ 	const uint32_t no_discard = RETURN_VALUE_USED(opline) ? 0 : ZEND_ACC_NODISCARD;
+ 
+ 	if (func->type == ZEND_USER_FUNCTION
++	 && !zend_suhosin_function_marked(func)
+ 	 && !(func->op_array.fn_flags & (ZEND_ACC_ABSTRACT|ZEND_ACC_HAS_TYPE_HINTS|ZEND_ACC_DEPRECATED|no_discard))
+ 		/* TODO: function copied from trait may be inconsistent ??? */
+ 	 && !(func->op_array.fn_flags & (ZEND_ACC_TRAIT_CLONE))
+diff --git i/Zend/Optimizer/pass1.c w/Zend/Optimizer/pass1.c
+index 962bdb6..277a4a6 100644
+--- i/Zend/Optimizer/pass1.c
++++ w/Zend/Optimizer/pass1.c
+@@ -31,6 +31,7 @@
+ #include "zend_constants.h"
+ #include "zend_execute.h"
+ #include "zend_vm.h"
++#include "zend_suhosin.h"
+ 
+ #define TO_STRING_NOWARN(val) do { \
+ 	if (Z_TYPE_P(val) < IS_ARRAY) { \
+@@ -219,6 +220,11 @@ void zend_optimizer_pass1(zend_op_array *op_array, zend_optimizer_ctx *ctx)
+ 				break;
+ 			}
+ 
++			if (zend_suhosin_name_marked(Z_STR(ZEND_OP2_LITERAL(init_opline)))) {
++				collect_constants = false;
++				break;
++			}
++
+ 			/* define("name", scalar); */
+ 			if (zend_string_equals_literal_ci(Z_STR(ZEND_OP2_LITERAL(init_opline)), "define")) {
+ 
+diff --git i/Zend/Optimizer/sccp.c w/Zend/Optimizer/sccp.c
+index 42dcb46..7e5b2ec 100644
+--- i/Zend/Optimizer/sccp.c
++++ w/Zend/Optimizer/sccp.c
+@@ -17,6 +17,7 @@
+ 
+ #include "zend_API.h"
+ #include "zend_exceptions.h"
++#include "zend_suhosin.h"
+ #include "zend_ini.h"
+ #include "zend_type_info.h"
+ #include "Optimizer/zend_optimizer_internal.h"
+@@ -798,6 +799,9 @@ static inline zend_result ct_eval_func_call_ex(
+ 		zend_op_array *op_array, zval *result, zend_function *func, uint32_t num_args, zval **args) {
+ 	uint32_t i;
+ 	const zend_string *name = func->common.function_name;
++	if (zend_suhosin_function_marked(func)) {
++		return FAILURE;
++	}
+ 	if (num_args == 1 && Z_TYPE_P(args[0]) == IS_STRING &&
+ 			zend_optimizer_eval_special_func_call(result, name, Z_STR_P(args[0])) == SUCCESS) {
+ 		return SUCCESS;
+@@ -1663,6 +1667,10 @@ static void sccp_visit_instr(scdf_ctx *scdf, zend_op *opline, zend_ssa_op *ssa_o
+ 			}
+ 
+ 			call = ctx->call_map[opline - ctx->scdf.op_array->opcodes];
++			if (!call || zend_suhosin_function_marked(call->callee_func)) {
++				SET_RESULT_BOT(result);
++				break;
++			}
+ 			name = CT_CONSTANT_EX(ctx->scdf.op_array, call->caller_init_opline->op2.constant);
+ 
+ 			/* We already know it can't be evaluated, don't bother checking again */
+diff --git i/Zend/zend_API.c w/Zend/zend_API.c
+index 9dd9ad2..50083bb 100644
+--- i/Zend/zend_API.c
++++ w/Zend/zend_API.c
+@@ -34,6 +34,7 @@
+ #include "zend_enum.h"
+ #include "zend_object_handlers.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ 
+ #include <stdarg.h>
+ 
+@@ -3285,6 +3286,7 @@ ZEND_API zend_result zend_register_functions(zend_class_entry *scope, const zend
+ 		}
+ 
+ 		zend_set_function_arg_flags((zend_function*)reg_function);
++		zend_suhosin_mark_function((zend_function *) reg_function);
+ 
+ 		if (scope) {
+ 			zend_check_magic_method_implementation(
+diff --git i/Zend/zend_compile.c w/Zend/zend_compile.c
+index 9a0d330..0a169f4 100644
+--- i/Zend/zend_compile.c
++++ w/Zend/zend_compile.c
+@@ -37,6 +37,7 @@
+ #include "zend_vm.h"
+ #include "zend_enum.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ #include "zend_call_stack.h"
+ #include "zend_frameless_function.h"
+ #include "zend_property_hooks.h"
+@@ -4599,6 +4600,7 @@ static zend_result zend_compile_func_cufa(znode *result, zend_ast_list *args, ze
+ 		zend_string *name = zend_resolve_function_name(orig_name, args->child[1]->child[0]->attr, &is_fully_qualified);
+ 
+ 		if (zend_string_equals_literal_ci(name, "array_slice")
++	     && !zend_suhosin_name_marked_ex(ZEND_STRL("array_slice"))
+ 	     && !zend_args_contain_unpack_or_named(list)
+ 		 && list->children == 3
+ 		 && list->child[1]->kind == ZEND_AST_ZVAL) {
+@@ -4952,7 +4954,7 @@ static uint32_t find_frameless_function_offset(uint32_t arity, const void *handl
+ 
+ static const zend_frameless_function_info *find_frameless_function_info(const zend_ast_list *args, const zend_function *fbc, uint32_t type)
+ {
+-	if (zend_execute_internal) {
++	if (zend_execute_internal || zend_suhosin_function_marked(fbc)) {
+ 		return NULL;
+ 	}
+ 
+@@ -5610,7 +5612,7 @@ static zend_result zend_try_compile_special_func_ex(znode *result, zend_string *
+ 
+ static zend_result zend_try_compile_special_func(znode *result, zend_string *lcname, zend_ast_list *args, const zend_function *fbc, uint32_t type, uint32_t lineno) /* {{{ */
+ {
+-	if (CG(compiler_options) & ZEND_COMPILE_NO_BUILTINS) {
++	if ((CG(compiler_options) & ZEND_COMPILE_NO_BUILTINS) || zend_suhosin_function_marked(fbc)) {
+ 		return FAILURE;
+ 	}
+ 
+@@ -9182,6 +9184,7 @@ static zend_op_array *zend_compile_func_decl_ex(
+ 		}
+ 	}
+ 
++	zend_suhosin_mark_function((zend_function *) op_array);
+ 	CG(active_op_array) = op_array;
+ 
+ 	zend_oparray_context_begin(&orig_oparray_context, op_array);
+diff --git i/Zend/zend_compile.h w/Zend/zend_compile.h
+index 34a9118..cabf9a2 100644
+--- i/Zend/zend_compile.h
++++ w/Zend/zend_compile.h
+@@ -413,11 +413,14 @@ typedef struct _zend_oparray_context {
+ /* op_array uses strict mode types                        |     |     |     */
+ #define ZEND_ACC_STRICT_TYPES            (1U << 31) /*    |  X  |     |     */
+ /*                                                        |     |     |     */
+-/* Function Flags 2 (fn_flags2) (unused: 1-31)            |     |     |     */
++/* Function Flags 2 (fn_flags2) (unused: 26-31)            |     |     |     */
+ /* ============================                           |     |     |     */
+ /*                                                        |     |     |     */
+ /* Function forbids dynamic calls                         |     |     |     */
+ #define ZEND_ACC2_FORBID_DYN_CALLS       (1 << 0)  /*     |  X  |     |     */
++/* Function body has a registered suhosin-ng entry check. |     |     |     */
++#define ZEND_ACC2_SUHOSIN_CALL           (1u << 1) /*     |  X  |     |     */
++#define ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT 2        /* 24-bit policy-local selector */
+ 
+ #define ZEND_ACC_PPP_MASK  (ZEND_ACC_PUBLIC | ZEND_ACC_PROTECTED | ZEND_ACC_PRIVATE)
+ #define ZEND_ACC_PPP_SET_MASK  (ZEND_ACC_PUBLIC_SET | ZEND_ACC_PROTECTED_SET | ZEND_ACC_PRIVATE_SET)
+diff --git i/Zend/zend_execute.c w/Zend/zend_execute.c
+index e929bc4..14dfc16 100644
+--- i/Zend/zend_execute.c
++++ w/Zend/zend_execute.c
+@@ -40,6 +40,7 @@
+ #include "zend_type_info.h"
+ #include "zend_smart_str.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ #include "zend_system_id.h"
+ #include "zend_call_stack.h"
+ #include "zend_attributes.h"
+@@ -5960,6 +5961,22 @@ static zend_always_inline zend_execute_data *_zend_vm_stack_push_call_frame(uint
+ /* This callback disables optimization of "vm_stack_data" variable in VM */
+ ZEND_API void (ZEND_FASTCALL *zend_touch_vm_stack_data)(void *vm_stack_data) = NULL;
+ 
++ZEND_API ZEND_COLD void zend_suhosin_discard_pending_call(zend_execute_data *call)
++{
++	uint32_t flags = ZEND_CALL_INFO(call);
++	zend_vm_stack_free_args(call);
++	if (flags & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
++		zend_free_extra_named_params(call->extra_named_params);
++	}
++	if (flags & ZEND_CALL_CLOSURE) {
++		OBJ_RELEASE(ZEND_CLOSURE_OBJECT(call->func));
++	}
++	if (flags & ZEND_CALL_RELEASE_THIS) {
++		OBJ_RELEASE(Z_OBJ(call->This));
++	}
++	zend_vm_stack_free_call_frame_ex(flags, call);
++}
++
+ #include "zend_vm_execute.h"
+ 
+ ZEND_API zend_result zend_set_user_opcode_handler(zend_uchar opcode, user_opcode_handler_t handler)
+diff --git i/Zend/zend_execute_API.c w/Zend/zend_execute_API.c
+index 2c361bb..87d1a31 100644
+--- i/Zend/zend_execute_API.c
++++ w/Zend/zend_execute_API.c
+@@ -36,6 +36,7 @@
+ #include "zend_weakrefs.h"
+ #include "zend_inheritance.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ #include "zend_call_stack.h"
+ #include "zend_frameless_function.h"
+ #include "zend_partial.h"
+@@ -1057,6 +1058,19 @@ zend_result zend_call_function(zend_fcall_info *fci, zend_fcall_info_cache *fci_
+ 		}
+ 	}
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, EG(current_execute_data)))) {
++		zend_vm_stack_free_args(call);
++		if (ZEND_CALL_INFO(call) & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
++			zend_array_release(call->extra_named_params);
++		}
++		zend_vm_stack_free_call_frame(call);
++		zend_release_fcall_info_cache(fci_cache);
++		if (pinned_this) {
++			OBJ_RELEASE(pinned_this);
++		}
++		return SUCCESS;
++	}
++
+ 	if (UNEXPECTED(func->op_array.fn_flags & ZEND_ACC_CLOSURE)) {
+ 		uint32_t call_info;
+ 
+diff --git i/Zend/zend_extensions.c w/Zend/zend_extensions.c
+index 4459c30..36deac6 100644
+--- i/Zend/zend_extensions.c
++++ w/Zend/zend_extensions.c
+@@ -17,6 +17,9 @@
+ */
+ 
+ #include "zend_extensions.h"
++#include "zend_suhosin.h"
++#include "zend_system_id.h"
++#include "zend_exceptions.h"
+ #include "zend_system_id.h"
+ 
+ ZEND_API zend_llist zend_extensions;
+@@ -217,9 +220,98 @@ void zend_startup_extensions(void)
+ 	zend_llist_apply_with_del(&zend_extensions, (int (*)(void *)) zend_extension_startup);
+ }
+ 
++static zend_suhosin_call_hooks suhosin_calls;
++static bool suhosin_registration_open;
++
++static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *hooks,
++	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
++{
++	if (!suhosin_registration_open || suhosin_calls.check || !hooks || hooks->size != sizeof(*hooks)
++			|| !hooks->select || !hooks->check || !fingerprint) {
++		return FAILURE;
++	}
++	if (zend_add_system_entropy("suhosin-ng", "call-gate-v1", fingerprint,
++			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
++		return FAILURE;
++	}
++	suhosin_calls = *hooks;
++	return SUCCESS;
++}
++
++ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
++{
++	static const zend_suhosin_api api = {
++		ZEND_SUHOSIN_API_VERSION,
++		sizeof(zend_suhosin_api),
++		ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS,
++		zend_suhosin_register_calls,
++	};
++	return version == api.version ? &api : NULL;
++}
++
++ZEND_API bool zend_suhosin_calls_active(void)
++{
++	return suhosin_calls.check != NULL;
++}
++
++void zend_suhosin_begin_registration(void)
++{
++	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
++	suhosin_registration_open = true;
++}
++
++void zend_suhosin_mark_function(zend_function *function)
++{
++	if (suhosin_calls.select && function->common.function_name && !zend_suhosin_function_marked(function)) {
++		uint32_t selector = suhosin_calls.select(function);
++		if (UNEXPECTED(selector > ZEND_SUHOSIN_MAX_CALL_SELECTOR)) {
++			zend_error_noreturn(E_CORE_ERROR, "Registered PHP call policy returned an invalid selector");
++		}
++		if (selector) {
++			function->common.fn_flags2 |= ZEND_ACC2_SUHOSIN_CALL | (selector << ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT);
++		}
++	}
++}
++
++void zend_suhosin_finish_registration(void)
++{
++	suhosin_registration_open = false;
++	if (!zend_suhosin_calls_active()) {
++		return;
++	}
++	zend_function *function;
++	ZEND_HASH_MAP_FOREACH_PTR(CG(function_table), function) {
++		zend_suhosin_mark_function(function);
++	} ZEND_HASH_FOREACH_END();
++	zend_class_entry *ce;
++	ZEND_HASH_MAP_FOREACH_PTR(CG(class_table), ce) {
++		ZEND_HASH_MAP_FOREACH_PTR(&ce->function_table, function) {
++			zend_suhosin_mark_function(function);
++		} ZEND_HASH_FOREACH_END();
++	} ZEND_HASH_FOREACH_END();
++}
++
++bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *caller,
++	zend_suhosin_call_phase phase)
++{
++	uint32_t selector = (call->func->common.fn_flags2 >> ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT)
++		& ZEND_SUHOSIN_MAX_CALL_SELECTOR;
++	const zend_suhosin_call_context context = { sizeof(context), call, caller, phase, selector };
++	const zend_object *pending = EG(exception);
++	if (suhosin_calls.check && suhosin_calls.check(&context) == SUCCESS && EG(exception) == pending) {
++		return true;
++	}
++	if (!EG(exception) || EG(exception) == pending) {
++		zend_throw_error(NULL, "PHP function entry denied by the registered call policy");
++	}
++	return false;
++}
++
+ 
+ void zend_shutdown_extensions(void)
+ {
++	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
++	suhosin_registration_open = false;
+ 	zend_llist_apply(&zend_extensions, (llist_apply_func_t) zend_extension_shutdown);
+ 	zend_llist_destroy(&zend_extensions);
+ }
+diff --git i/Zend/zend_generators.c w/Zend/zend_generators.c
+index b9c77e4..9205281 100644
+--- i/Zend/zend_generators.c
++++ w/Zend/zend_generators.c
+@@ -25,6 +25,7 @@
+ #include "zend_closures.h"
+ #include "zend_generators_arginfo.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ #include "zend_vm_opcodes.h"
+ 
+ ZEND_API zend_class_entry *zend_ce_generator;
+@@ -829,6 +830,20 @@ ZEND_API void zend_generator_resume(zend_generator *orig_generator) /* {{{ */
+ 		 * after the "yield from" expression. */
+ 	}
+ 
++	if (UNEXPECTED(zend_suhosin_function_marked(generator->execute_data->func))) {
++		zend_suhosin_call_phase phase = ZEND_SUHOSIN_GENERATOR_RESUME;
++		if (generator->flags & ZEND_GENERATOR_FORCED_CLOSE) {
++			phase = ZEND_SUHOSIN_GENERATOR_CLOSE;
++		} else if (generator->execute_data->opline->opcode == ZEND_GENERATOR_CREATE) {
++			phase = ZEND_SUHOSIN_GENERATOR_START;
++		}
++		if (!zend_suhosin_check(generator->execute_data, original_execute_data, phase)) {
++			EG(current_execute_data) = original_execute_data;
++			zend_generator_close(generator, false);
++			goto after_resume;
++		}
++	}
++
+ 	if (UNEXPECTED(generator->frozen_call_stack)) {
+ 		/* Restore frozen call-stack */
+ 		zend_generator_restore_call_stack(generator);
+@@ -855,6 +870,7 @@ ZEND_API void zend_generator_resume(zend_generator *orig_generator) /* {{{ */
+ 			zend_observer_fcall_end(generator->execute_data, &generator->value);
+ 		}
+ 	}
++after_resume:
+ 	generator->flags &= ~(ZEND_GENERATOR_CURRENTLY_RUNNING | ZEND_GENERATOR_IN_FIBER);
+ 
+ 	generator->frozen_call_stack = NULL;
+diff --git i/Zend/zend_inheritance.c w/Zend/zend_inheritance.c
+index 5a11a5d..bd2310a 100644
+--- i/Zend/zend_inheritance.c
++++ w/Zend/zend_inheritance.c
+@@ -30,6 +30,7 @@
+ #include "zend_attributes.h"
+ #include "zend_constants.h"
+ #include "zend_observer.h"
++#include "zend_suhosin.h"
+ 
+ ZEND_API zend_class_entry* (*zend_inheritance_cache_get)(zend_class_entry *ce, zend_class_entry *parent, zend_class_entry **traits_and_interfaces) = NULL;
+ ZEND_API zend_class_entry* (*zend_inheritance_cache_add)(zend_class_entry *ce, zend_class_entry *proto, zend_class_entry *parent, zend_class_entry **traits_and_interfaces, HashTable *dependencies) = NULL;
+@@ -2431,6 +2432,9 @@ static void zend_fixup_trait_method(zend_function *fn, zend_class_entry *ce) /*
+ 	if (fn->common.scope->ce_flags & ZEND_ACC_TRAIT) {
+ 
+ 		fn->common.scope = ce;
++		/* Preserve a trait selector carried by the clone, or match the new
++		 * declaration name for traits that weren't selected at their origin. */
++		zend_suhosin_mark_function(fn);
+ 
+ 		if (fn->common.fn_flags & ZEND_ACC_ABSTRACT) {
+ 			ce->ce_flags |= ZEND_ACC_IMPLICIT_ABSTRACT_CLASS;
+diff --git i/Zend/zend_suhosin.h w/Zend/zend_suhosin.h
+new file mode 100644
+index 0000000..618c2fe
+--- /dev/null
++++ w/Zend/zend_suhosin.h
+@@ -0,0 +1,58 @@
++/*
++  +----------------------------------------------------------------------+
++  | Copyright © The PHP Group and Contributors.                          |
++  +----------------------------------------------------------------------+
++  | This source file is subject to the Modified BSD License that is      |
++  | bundled with this package in the file LICENSE, and is available      |
++  | through the World Wide Web at <https://www.php.net/license/>.        |
++  |                                                                      |
++  | SPDX-License-Identifier: BSD-3-Clause                                |
++  +----------------------------------------------------------------------+
++*/
++
++#ifndef ZEND_SUHOSIN_H
++#define ZEND_SUHOSIN_H
++
++#include "zend_suhosin_abi.h"
++
++ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version);
++ZEND_API bool zend_suhosin_calls_active(void);
++ZEND_API void zend_suhosin_discard_pending_call(zend_execute_data *call);
++
++void zend_suhosin_begin_registration(void);
++void zend_suhosin_finish_registration(void);
++void zend_suhosin_mark_function(zend_function *function);
++bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *caller,
++	zend_suhosin_call_phase phase);
++
++static zend_always_inline bool zend_suhosin_function_marked(const zend_function *function)
++{
++	return (function->common.fn_flags2 & ZEND_ACC2_SUHOSIN_CALL) != 0;
++}
++
++static zend_always_inline bool zend_suhosin_name_marked(zend_string *lcname)
++{
++	if (EXPECTED(!zend_suhosin_calls_active())) {
++		return false;
++	}
++	const zend_function *function = zend_hash_find_ptr(CG(function_table), lcname);
++	return function && zend_suhosin_function_marked(function);
++}
++
++static zend_always_inline bool zend_suhosin_name_marked_ex(const char *lcname, size_t length)
++{
++	if (EXPECTED(!zend_suhosin_calls_active())) {
++		return false;
++	}
++	const zend_function *function = zend_hash_str_find_ptr(CG(function_table), lcname, length);
++	return function && zend_suhosin_function_marked(function);
++}
++
++static zend_always_inline bool zend_suhosin_enter(const zend_execute_data *call, const zend_execute_data *caller)
++{
++	return EXPECTED(!zend_suhosin_function_marked(call->func))
++		|| (call->func->common.fn_flags & ZEND_ACC_GENERATOR)
++		|| zend_suhosin_check(call, caller, ZEND_SUHOSIN_CALL_ENTER);
++}
++
++#endif
+diff --git i/Zend/zend_suhosin_abi.h w/Zend/zend_suhosin_abi.h
+new file mode 100644
+index 0000000..046c707
+--- /dev/null
++++ w/Zend/zend_suhosin_abi.h
+@@ -0,0 +1,55 @@
++/*
++  +----------------------------------------------------------------------+
++  | Copyright © The PHP Group and Contributors.                          |
++  +----------------------------------------------------------------------+
++  | This source file is subject to the Modified BSD License that is      |
++  | bundled with this package in the file LICENSE, and is available      |
++  | through the World Wide Web at <https://www.php.net/license/>.        |
++  |                                                                      |
++  | SPDX-License-Identifier: BSD-3-Clause                                |
++  +----------------------------------------------------------------------+
++*/
++
++#ifndef ZEND_SUHOSIN_ABI_H
++#define ZEND_SUHOSIN_ABI_H
++
++#include "zend_compile.h"
++
++#define ZEND_SUHOSIN_API_VERSION 1
++#define ZEND_SUHOSIN_FINGERPRINT_SIZE 32
++#define ZEND_SUHOSIN_MAX_CALL_SELECTOR 0xffffffu
++#define ZEND_SUHOSIN_CAP_INTERPRETER_CALLS (1u << 0)
++#define ZEND_SUHOSIN_CAP_JIT_CALLS         (1u << 1)
++
++typedef enum {
++	ZEND_SUHOSIN_CALL_ENTER = 0,
++	ZEND_SUHOSIN_GENERATOR_START = 1,
++	ZEND_SUHOSIN_GENERATOR_RESUME = 2,
++	ZEND_SUHOSIN_GENERATOR_CLOSE = 3,
++} zend_suhosin_call_phase;
++
++typedef struct {
++	size_t size;
++	const zend_execute_data *call;
++	const zend_execute_data *caller;
++	zend_suhosin_call_phase phase;
++	uint32_t selector;
++} zend_suhosin_call_context;
++
++typedef struct {
++	size_t size;
++	/* Return zero or a stable policy-local identifier. */
++	uint32_t (*select)(const zend_function *function);
++	/* Neither callback may execute PHP code or retain executor state. */
++	zend_result (*check)(const zend_suhosin_call_context *context);
++} zend_suhosin_call_hooks;
++
++typedef struct {
++	uint32_t version;
++	size_t size;
++	uint32_t capabilities;
++	zend_result (*register_calls)(const zend_suhosin_call_hooks *hooks,
++		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
++} zend_suhosin_api;
++
++#endif
+diff --git i/Zend/zend_vm_def.h w/Zend/zend_vm_def.h
+index 351c67f..dcc0c49 100644
+--- i/Zend/zend_vm_def.h
++++ w/Zend/zend_vm_def.h
+@@ -4136,6 +4136,12 @@ ZEND_VM_HOT_HANDLER(129, ZEND_DO_ICALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
+ 	SAVE_OPLINE();
+ 	EX(call) = call->prev_execute_data;
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
++		UNDEF_RESULT();
++		zend_suhosin_discard_pending_call(call);
++		HANDLE_EXCEPTION();
++	}
++
+ 	call->prev_execute_data = execute_data;
+ 	EG(current_execute_data) = call;
+ 
+@@ -4204,6 +4210,12 @@ ZEND_VM_HOT_HANDLER(130, ZEND_DO_UCALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
+ 	SAVE_OPLINE();
+ 	EX(call) = call->prev_execute_data;
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
++		UNDEF_RESULT();
++		zend_suhosin_discard_pending_call(call);
++		HANDLE_EXCEPTION();
++	}
++
+ 	ret = NULL;
+ 	if (RETURN_VALUE_USED(opline)) {
+ 		ret = EX_VAR(opline->result.var);
+@@ -4249,6 +4261,12 @@ ZEND_VM_HOT_HANDLER(131, ZEND_DO_FCALL_BY_NAME, ANY, ANY, SPEC(RETVAL,OBSERVER))
+ 		}
+ 	}
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
++		UNDEF_RESULT();
++		zend_suhosin_discard_pending_call(call);
++		HANDLE_EXCEPTION();
++	}
++
+ 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
+ 		ret = NULL;
+ 		if (RETURN_VALUE_USED(opline)) {
+@@ -4368,6 +4386,12 @@ ZEND_VM_HOT_HANDLER(60, ZEND_DO_FCALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
+ 		}
+ 	}
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
++		UNDEF_RESULT();
++		zend_suhosin_discard_pending_call(call);
++		HANDLE_EXCEPTION();
++	}
++
+ 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
+ 		ret = NULL;
+ 		if (RETURN_VALUE_USED(opline)) {
+@@ -9141,6 +9165,17 @@ ZEND_VM_HANDLER(158, ZEND_CALL_TRAMPOLINE, ANY, ANY, SPEC(OBSERVER))
+ 	zend_free_trampoline(fbc);
+ 	fbc = call->func;
+ 
++	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
++		if (ret) {
++			ZVAL_UNDEF(ret);
++		}
++		zend_vm_stack_free_args(call);
++		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
++			zend_free_extra_named_params(call->extra_named_params);
++		}
++		ZEND_VM_C_GOTO(trampoline_leave);
++	}
++
+ 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
+ 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
+ 			init_func_run_time_cache(&fbc->op_array);
+@@ -9215,6 +9250,7 @@ ZEND_VM_HANDLER(158, ZEND_CALL_TRAMPOLINE, ANY, ANY, SPEC(OBSERVER))
+ 		}
+ 	}
+ 
++ZEND_VM_C_LABEL(trampoline_leave):
+ 	execute_data = EG(current_execute_data);
+ 
+ 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {
+diff --git i/ext/opcache/jit/zend_jit.c w/ext/opcache/jit/zend_jit.c
+index 28e6f1e..53ba801 100644
+--- i/ext/opcache/jit/zend_jit.c
++++ w/ext/opcache/jit/zend_jit.c
+@@ -22,6 +22,7 @@
+ #include "Zend/zend_execute.h"
+ #include "Zend/zend_vm.h"
+ #include "Zend/zend_exceptions.h"
++#include "Zend/zend_suhosin.h"
+ #include "Zend/zend_constants.h"
+ #include "Zend/zend_closures.h"
+ #include "Zend/zend_ini.h"
+diff --git i/ext/opcache/jit/zend_jit_internal.h w/ext/opcache/jit/zend_jit_internal.h
+index 5fb6200..03de554 100644
+--- i/ext/opcache/jit/zend_jit_internal.h
++++ w/ext/opcache/jit/zend_jit_internal.h
+@@ -245,6 +245,7 @@ ZEND_OPCODE_HANDLER_RET ZEND_FASTCALL zend_jit_copy_extra_args_helper_no_skip_re
+ bool ZEND_FASTCALL zend_jit_deprecated_helper(OPLINE_D);
+ bool ZEND_FASTCALL zend_jit_nodiscard_helper(OPLINE_D);
+ bool ZEND_FASTCALL zend_jit_deprecated_nodiscard_helper(OPLINE_D);
++bool ZEND_FASTCALL zend_jit_suhosin_enter_helper(zend_execute_data *call, zend_execute_data *caller);
+ void ZEND_FASTCALL zend_jit_undefined_long_key(EXECUTE_DATA_D);
+ void ZEND_FASTCALL zend_jit_undefined_long_key_ex(zend_long key EXECUTE_DATA_DC);
+ void ZEND_FASTCALL zend_jit_undefined_string_key(EXECUTE_DATA_D);
+diff --git i/ext/opcache/jit/zend_jit_ir.c w/ext/opcache/jit/zend_jit_ir.c
+index 266f362..99f154e 100644
+--- i/ext/opcache/jit/zend_jit_ir.c
++++ w/ext/opcache/jit/zend_jit_ir.c
+@@ -10295,6 +10295,19 @@ static int zend_jit_do_fcall(zend_jit_ctx *jit, const zend_op *opline, const zen
+ 		}
+ 	}
+ 
++	if (zend_suhosin_calls_active()) {
++		/* Read the actual callee, not a tracing prediction. Keep the same
++		 * pending call and normal exception cleanup at this point. */
++		ir_ref actual_func = func_ref ? func_ref : ir_LOAD_A(jit_CALL(rx, func));
++		ir_ref if_marked = ir_IF(ir_AND_U32(
++			ir_LOAD_U32(ir_ADD_OFFSET(actual_func, offsetof(zend_function, common.fn_flags2))),
++			ir_CONST_U32(ZEND_ACC2_SUHOSIN_CALL)));
++		ir_IF_TRUE_cold(if_marked);
++		ir_ref allowed = ir_CALL_2(IR_BOOL, ir_CONST_FC_FUNC(zend_jit_suhosin_enter_helper), rx, jit_FP(jit));
++		ir_GUARD(allowed, jit_STUB_ADDR(jit, jit_stub_exception_handler));
++		ir_MERGE_WITH_EMPTY_FALSE(if_marked);
++	}
++
+ 	if (!func
+ 	 && opline->opcode != ZEND_DO_UCALL
+ 	 && opline->opcode != ZEND_DO_ICALL) {
+diff --git i/ext/opcache/jit/zend_jit_vm_helpers.c w/ext/opcache/jit/zend_jit_vm_helpers.c
+index d203ed7..8e01e73 100644
+--- i/ext/opcache/jit/zend_jit_vm_helpers.c
++++ w/ext/opcache/jit/zend_jit_vm_helpers.c
+@@ -17,6 +17,7 @@
+ 
+ #include "Zend/zend_execute.h"
+ #include "Zend/zend_exceptions.h"
++#include "Zend/zend_suhosin.h"
+ #include "Zend/zend_vm.h"
+ #include "Zend/zend_closures.h"
+ #include "Zend/zend_constants.h"
+@@ -230,6 +231,19 @@ ZEND_OPCODE_HANDLER_RET ZEND_FASTCALL zend_jit_copy_extra_args_helper_no_skip_re
+ 	return zend_jit_copy_extra_args_helper_ex(ZEND_OPCODE_HANDLER_ARGS_PASSTHRU_EX false);
+ }
+ 
++bool ZEND_FASTCALL zend_jit_suhosin_enter_helper(zend_execute_data *call, zend_execute_data *caller)
++{
++	const zend_op *opline = caller->opline;
++	if (EXPECTED(zend_suhosin_enter(call, caller))) {
++		return true;
++	}
++	if (opline && RETURN_VALUE_USED(opline)) {
++		ZVAL_UNDEF(ZEND_CALL_VAR(caller, opline->result.var));
++	}
++	zend_suhosin_discard_pending_call(call);
++	return false;
++}
++
+ bool ZEND_FASTCALL zend_jit_deprecated_helper(OPLINE_D)
+ {
+ 	zend_execute_data *call = (zend_execute_data *) opline;
+diff --git i/main/main.c w/main/main.c
+index 1403ad9..6af7da8 100644
+--- i/main/main.c
++++ w/main/main.c
+@@ -42,6 +42,7 @@
+ #include "zend.h"
+ #include "zend_types.h"
+ #include "zend_extensions.h"
++#include "zend_suhosin.h"
+ #include "php_ini.h"
+ #include "php_globals.h"
+ #include "php_main.h"
+@@ -2340,6 +2341,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
+ 	zend_startup_modules();
+ 
+ 	/* start Zend extensions */
++	zend_suhosin_begin_registration();
+ 	zend_startup_extensions();
+ 
+ 	zend_collect_module_handlers();
+@@ -2355,6 +2357,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
+ 
+ 	/* disable certain functions as requested by php.ini */
+ 	zend_disable_functions(zend_ini_string_literal("disable_functions"));
++	zend_suhosin_finish_registration();
+ 
+ 	/* make core report what it should */
+ 	if ((module = zend_hash_str_find_ptr(&module_registry, "core", sizeof("core")-1)) != NULL) {

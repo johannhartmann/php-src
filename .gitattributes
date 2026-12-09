@@ -24,6 +24,8 @@
 **/*_decl.h linguist-generated -diff
 /main/debug_gdb_scripts.c linguist-generated -diff
 /Zend/zend_vm_execute.h linguist-generated -diff
+# Preserve patch context markers. Check whitespace when applying the patches.
+/patches/php-8.6/*.patch -whitespace
 /Zend/zend_vm_handlers.h linguist-generated -diff
 /Zend/zend_vm_opcodes.[ch] linguist-generated -diff
 

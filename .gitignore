@@ -315,4 +315,9 @@ tmp-php.ini
 !/ext/fileinfo/magicdata.patch
 !/ext/lexbor/patches/*.patch
 !/ext/pcre/pcre2lib/config.h
+!/ext/suhosin-ng/tests/integration/p1/calls.php
+!/ext/suhosin-ng/tests/integration/p1/hot.php
+!/ext/suhosin-ng/tests/integration/p2/fixture.php
+!/ext/suhosin-ng/tests/integration/sanitizers/build.sh
+!/patches/php-8.6/*.patch
 !/win32/build/Makefile

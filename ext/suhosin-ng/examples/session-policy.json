@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "profile": "extension",
+  "code": {"dynamic_strings": "deny"},
+  "session": {
+    "save_handlers": ["files"],
+    "serializers": ["php_serialize"],
+    "strict_ids": true,
+    "cookie_secure": true,
+    "cookie_httponly": true,
+    "cookie_samesite": "Lax",
+    "upload_progress": false
+  },
+  "ini": {"fixed": {"session.use_only_cookies": "1"}},
+  "events": {"max_per_request": 32}
+}

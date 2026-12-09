@@ -1,0 +1,1960 @@
+diff --git a/Zend/zend_extensions.c b/Zend/zend_extensions.c
+index 8abea7a..cabe337 100644
+--- a/Zend/zend_extensions.c
++++ b/Zend/zend_extensions.c
+@@ -222,6 +222,8 @@ void zend_startup_extensions(void)
+ 
+ static zend_suhosin_call_hooks suhosin_calls;
+ static zend_suhosin_code_hooks suhosin_code;
++static zend_suhosin_http_hooks suhosin_http;
++static zend_suhosin_http_limits suhosin_http_limits;
+ static bool suhosin_registration_open;
+ 
+ static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *hooks,
+@@ -254,6 +256,41 @@ static zend_result zend_suhosin_register_code(const zend_suhosin_code_hooks *hoo
+ 	return SUCCESS;
+ }
+ 
++static zend_result zend_suhosin_register_http(const zend_suhosin_http_limits *limits,
++	const zend_suhosin_http_hooks *hooks,
++	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
++{
++	if (!suhosin_registration_open || suhosin_http.check || !limits || limits->size != sizeof(*limits)
++			|| !hooks || hooks->size != sizeof(*hooks) || !hooks->check || !hooks->throw_rejection || !fingerprint) {
++		return FAILURE;
++	}
++	if (zend_add_system_entropy("suhosin-ng", "http-form-v3", fingerprint,
++			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
++		return FAILURE;
++	}
++	suhosin_http = *hooks;
++	suhosin_http_limits = *limits;
++	return SUCCESS;
++}
++
++const zend_suhosin_http_limits *zend_suhosin_http_policy(void)
++{
++	return suhosin_http.check ? &suhosin_http_limits : NULL;
++}
++
++bool zend_suhosin_http_check(const zend_suhosin_http_context *context)
++{
++	return suhosin_http.check(context);
++}
++
++void zend_suhosin_http_throw(const zend_suhosin_http_context *context)
++{
++	suhosin_http.throw_rejection(context);
++	if (!EG(exception)) {
++		zend_throw_error(NULL, "PHP input denied by the registered HTTP policy");
++	}
++}
++
+ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
+ {
+ 	static const zend_suhosin_api api = {
+@@ -271,6 +308,22 @@ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
+ 		},
+ 		zend_suhosin_register_code,
+ 	};
++	static const zend_suhosin_http_api http_api = {
++		{
++			{
++				ZEND_SUHOSIN_HTTP_API_VERSION,
++				sizeof(zend_suhosin_http_api),
++				ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS
++					| ZEND_SUHOSIN_CAP_CODE_ADMISSION | ZEND_SUHOSIN_CAP_HTTP_FORM,
++				zend_suhosin_register_calls,
++			},
++			zend_suhosin_register_code,
++		},
++		zend_suhosin_register_http,
++	};
++	if (version == http_api.code.base.version) {
++		return &http_api.code.base;
++	}
+ 	if (version == code_api.base.version) {
+ 		return &code_api.base;
+ 	}
+@@ -317,6 +370,7 @@ ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t fl
+ 
+ void zend_suhosin_begin_registration(void)
+ {
++	suhosin_http = (zend_suhosin_http_hooks) { 0 };
+ 	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+ 	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+ 	suhosin_registration_open = true;
+@@ -372,6 +426,7 @@ bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *
+ 
+ void zend_shutdown_extensions(void)
+ {
++	suhosin_http = (zend_suhosin_http_hooks) { 0 };
+ 	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+ 	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+ 	suhosin_registration_open = false;
+diff --git a/Zend/zend_suhosin.h b/Zend/zend_suhosin.h
+index 311fbae..4772f53 100644
+--- a/Zend/zend_suhosin.h
++++ b/Zend/zend_suhosin.h
+@@ -18,6 +18,9 @@
+ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version);
+ ZEND_API bool zend_suhosin_calls_active(void);
+ ZEND_API bool zend_suhosin_code_active(void);
++const zend_suhosin_http_limits *zend_suhosin_http_policy(void);
++bool zend_suhosin_http_check(const zend_suhosin_http_context *context);
++void zend_suhosin_http_throw(const zend_suhosin_http_context *context);
+ ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t flags,
+ 	const zend_string *filename, const zend_file_handle *file);
+ 
+diff --git a/Zend/zend_suhosin_abi.h b/Zend/zend_suhosin_abi.h
+index 83f0054..0d02c13 100644
+--- a/Zend/zend_suhosin_abi.h
++++ b/Zend/zend_suhosin_abi.h
+@@ -18,11 +18,13 @@
+ 
+ #define ZEND_SUHOSIN_API_VERSION 1
+ #define ZEND_SUHOSIN_CODE_API_VERSION 2
++#define ZEND_SUHOSIN_HTTP_API_VERSION 3
+ #define ZEND_SUHOSIN_FINGERPRINT_SIZE 32
+ #define ZEND_SUHOSIN_MAX_CALL_SELECTOR 0xffffffu
+ #define ZEND_SUHOSIN_CAP_INTERPRETER_CALLS (1u << 0)
+ #define ZEND_SUHOSIN_CAP_JIT_CALLS         (1u << 1)
+ #define ZEND_SUHOSIN_CAP_CODE_ADMISSION    (1u << 2)
++#define ZEND_SUHOSIN_CAP_HTTP_FORM         (1u << 3)
+ 
+ typedef enum {
+ 	ZEND_SUHOSIN_CALL_ENTER = 0,
+@@ -88,4 +90,86 @@ typedef struct {
+ 		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+ } zend_suhosin_code_api;
+ 
++typedef enum {
++	ZEND_SUHOSIN_HTTP_QUERY,
++	ZEND_SUHOSIN_HTTP_COOKIE,
++	ZEND_SUHOSIN_HTTP_POST,
++	ZEND_SUHOSIN_HTTP_SOURCE_COUNT,
++} zend_suhosin_http_source;
++
++typedef enum {
++	ZEND_SUHOSIN_HTTP_RAW_BYTES,
++	ZEND_SUHOSIN_HTTP_FIELDS,
++	ZEND_SUHOSIN_HTTP_NAME_BYTES,
++	ZEND_SUHOSIN_HTTP_VALUE_BYTES,
++	ZEND_SUHOSIN_HTTP_DECODED_BYTES,
++	ZEND_SUHOSIN_HTTP_DEPTH,
++	ZEND_SUHOSIN_HTTP_DUPLICATE,
++	ZEND_SUHOSIN_HTTP_NORMALIZED_COLLISION,
++	ZEND_SUHOSIN_HTTP_COLLISION,
++	ZEND_SUHOSIN_HTTP_INCOMPLETE,
++	ZEND_SUHOSIN_HTTP_INTERNAL,
++	ZEND_SUHOSIN_HTTP_PARTS,
++	ZEND_SUHOSIN_HTTP_FILES,
++	ZEND_SUHOSIN_HTTP_FILE_BYTES,
++	ZEND_SUHOSIN_HTTP_FILES_BYTES,
++	ZEND_SUHOSIN_HTTP_HEADER_BYTES,
++	ZEND_SUHOSIN_HTTP_PART_NAME_BYTES,
++	ZEND_SUHOSIN_HTTP_FILENAME_BYTES,
++	ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART,
++} zend_suhosin_http_reason;
++
++typedef struct {
++	uint64_t fields;
++	uint64_t name_bytes;
++	uint64_t value_bytes;
++	uint64_t decoded_bytes;
++	uint64_t depth;
++} zend_suhosin_http_fields;
++
++typedef struct {
++	uint64_t parts;
++	uint64_t files;
++	uint64_t file_bytes;
++	uint64_t files_total_bytes;
++	uint64_t header_bytes_per_part;
++	uint64_t field_name_bytes;
++	uint64_t filename_bytes;
++	bool enabled;
++	bool reject_incomplete;
++} zend_suhosin_http_multipart;
++
++typedef struct {
++	size_t size;
++	/* UINT64_MAX leaves a limit to PHP; zero is a hard zero. */
++	uint64_t raw_bytes[ZEND_SUHOSIN_HTTP_SOURCE_COUNT];
++	zend_suhosin_http_fields fields[ZEND_SUHOSIN_HTTP_SOURCE_COUNT];
++	uint32_t field_sources; /* A bit per zend_suhosin_http_source. */
++	bool forbid_duplicate;
++	bool forbid_collision;
++	zend_suhosin_http_multipart multipart;
++} zend_suhosin_http_limits;
++
++typedef struct {
++	size_t size;
++	zend_suhosin_http_source source;
++	zend_suhosin_http_reason reason;
++	bool explicit_parse;
++} zend_suhosin_http_context;
++
++typedef struct {
++	size_t size;
++	/* Return true to reject. This callback must not throw or execute PHP. */
++	bool (*check)(const zend_suhosin_http_context *context);
++	/* Called for explicit rejections, after the parser has released its state. */
++	void (*throw_rejection)(const zend_suhosin_http_context *context);
++} zend_suhosin_http_hooks;
++
++typedef struct {
++	zend_suhosin_code_api code;
++	zend_result (*register_http)(const zend_suhosin_http_limits *limits,
++		const zend_suhosin_http_hooks *hooks,
++		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
++} zend_suhosin_http_api;
++
+ #endif
+diff --git a/ext/standard/http.c b/ext/standard/http.c
+index 7d8f878..76f72d5 100644
+--- a/ext/standard/http.c
++++ b/ext/standard/http.c
+@@ -16,6 +16,7 @@
+ #include "php_ini.h"
+ #include "url.h"
+ #include "SAPI.h"
++#include "php_suhosin_http.h"
+ #include "zend_exceptions.h"
+ #include "basic_functions.h"
+ #include "zend_enum.h"
+@@ -352,7 +353,11 @@ PHP_FUNCTION(request_parse_body)
+ 		goto exit;
+ 	}
+ 
++	php_suhosin_http_begin_explicit();
+ 	sapi_read_post_data();
++	if (UNEXPECTED(php_suhosin_http_rejected())) {
++		goto exit;
++	}
+ 	if (!SG(request_info).post_entry) {
+ 		zend_throw_error(zend_ce_request_parse_body_exception, "Content-Type \"%s\" is not supported", SG(request_info).content_type);
+ 		goto exit;
+@@ -372,11 +377,19 @@ PHP_FUNCTION(request_parse_body)
+ 	ZVAL_COPY_VALUE(global_post, &old_post);
+ 	ZVAL_COPY_VALUE(global_files, &old_files);
+ 
+-	RETVAL_ARR(zend_new_pair(&post, &files));
++	if (UNEXPECTED(php_suhosin_http_rejected())) {
++		zval_ptr_dtor(&post);
++		zval_ptr_dtor(&files);
++	} else {
++		RETVAL_ARR(zend_new_pair(&post, &files));
++	}
+ 
+ exit:
+ 	SG(request_parse_body_context).throw_exceptions = false;
+ 	memset(&SG(request_parse_body_context).options_cache, 0, sizeof(SG(request_parse_body_context).options_cache));
++	if (UNEXPECTED(!php_suhosin_http_finish_explicit())) {
++		RETURN_THROWS();
++	}
+ }
+ 
+ PHP_FUNCTION(http_get_last_response_headers)
+diff --git a/ext/standard/url.c b/ext/standard/url.c
+index ac30302..1fb0b3c 100644
+--- a/ext/standard/url.c
++++ b/ext/standard/url.c
+@@ -18,6 +18,7 @@
+ #include <sys/types.h>
+ 
+ #include "php.h"
++#include "main/php_suhosin_http.h"
+ 
+ #include "url.h"
+ #include "file.h"
+@@ -580,6 +581,26 @@ PHP_FUNCTION(urldecode)
+ }
+ /* }}} */
+ 
++static zend_always_inline bool php_url_is_escape(const char *data, size_t following)
++{
++	return data[0] == '%' && following >= 2 && isxdigit((unsigned char)data[1])
++		&& isxdigit((unsigned char)data[2]);
++}
++
++size_t php_suhosin_url_decoded_length(const char *src, size_t len)
++{
++	size_t result = len;
++	while (len--) {
++		if (php_url_is_escape(src, len)) {
++			src += 2;
++			len -= 2;
++			result -= 2;
++		}
++		src++;
++	}
++	return result;
++}
++
+ PHPAPI size_t php_url_decode_ex(char *dest, const char *src, size_t src_len)
+ {
+ 	char *dest_start = dest;
+@@ -589,8 +610,7 @@ PHPAPI size_t php_url_decode_ex(char *dest, const char *src, size_t src_len)
+ 		if (*data == '+') {
+ 			*dest = ' ';
+ 		}
+-		else if (*data == '%' && src_len >= 2 && isxdigit((unsigned char)data[1])
+-				 && isxdigit((unsigned char)data[2])) {
++		else if (php_url_is_escape(data, src_len)) {
+ 			*dest = (char) php_htoi(data + 1);
+ 			data += 2;
+ 			src_len -= 2;
+diff --git a/main/SAPI.c b/main/SAPI.c
+index d43adfe..7d1b134 100644
+--- a/main/SAPI.c
++++ b/main/SAPI.c
+@@ -21,6 +21,8 @@
+ #include "php.h"
+ #include "SAPI.h"
+ #include "php_variables.h"
++#include "php_suhosin_http.h"
++#include "php_streams.h"
+ #include "php_ini.h"
+ #ifdef ZTS
+ #include "TSRM.h"
+@@ -130,10 +132,120 @@ PHP_FUNCTION(header_register_callback)
+ }
+ /* }}} */
+ 
++typedef struct {
++	bool initial;
++	bool explicit_parse;
++	int initial_status;
++	zend_suhosin_http_context explicit_error;
++} php_suhosin_http_state;
++
++ZEND_TLS php_suhosin_http_state http_state;
++
++const zend_suhosin_http_limits *php_suhosin_http_current(void)
++{
++	return (http_state.initial || http_state.explicit_parse) ? zend_suhosin_http_policy() : NULL;
++}
++
++int php_suhosin_http_status(void)
++{
++	return http_state.initial_status;
++}
++
++bool php_suhosin_http_rejected(void)
++{
++	return http_state.explicit_parse ? http_state.explicit_error.size != 0 : http_state.initial_status != 0;
++}
++
++bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason)
++{
++	if (php_suhosin_http_rejected()) {
++		return true;
++	}
++	const zend_suhosin_http_context context = {
++		sizeof(context), source, reason, http_state.explicit_parse,
++	};
++	if (!zend_suhosin_http_check(&context) && reason != ZEND_SUHOSIN_HTTP_INTERNAL) {
++		return false;
++	}
++	if (http_state.explicit_parse) {
++		http_state.explicit_error = context;
++	} else {
++		http_state.initial_status = reason == ZEND_SUHOSIN_HTTP_INTERNAL ? 500 :
++			(reason == ZEND_SUHOSIN_HTTP_DUPLICATE || reason == ZEND_SUHOSIN_HTTP_NORMALIZED_COLLISION
++				|| reason == ZEND_SUHOSIN_HTTP_COLLISION
++				|| reason == ZEND_SUHOSIN_HTTP_INCOMPLETE || reason == ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART ? 400 : 413);
++	}
++	return true;
++}
++
++void php_suhosin_http_finish_initial(void)
++{
++	http_state.initial = false;
++}
++
++void php_suhosin_http_begin_explicit(void)
++{
++	http_state.explicit_parse = zend_suhosin_http_policy() != NULL;
++	http_state.explicit_error.size = 0;
++}
++
++bool php_suhosin_http_finish_explicit(void)
++{
++	http_state.explicit_parse = false;
++	if (http_state.explicit_error.size) {
++		zend_suhosin_http_context error = http_state.explicit_error;
++		http_state.explicit_error.size = 0;
++		zend_suhosin_http_throw(&error);
++		return false;
++	}
++	return true;
++}
++
++static bool php_suhosin_http_body_size(uint64_t bytes)
++{
++	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
++	if (EXPECTED(!limits)) {
++		return true;
++	}
++	if (php_suhosin_http_rejected()) {
++		return false;
++	}
++	zend_long native = REQUEST_PARSE_BODY_OPTION_GET(post_max_size, SG(post_max_size));
++	uint64_t limit = limits->raw_bytes[ZEND_SUHOSIN_HTTP_POST];
++	if (!php_suhosin_http_post_enabled(limits)) {
++		return true;
++	}
++	if (native > 0) {
++		limit = MIN(limit, (uint64_t) native);
++	}
++	return bytes <= limit || !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++}
++
++bool php_suhosin_http_record_body(size_t bytes)
++{
++	if (UNEXPECTED(php_suhosin_http_current() && (SG(read_post_bytes) < 0
++			|| (uint64_t) bytes > INT64_MAX - (uint64_t) SG(read_post_bytes)))) {
++		SG(read_post_bytes) = INT64_MAX;
++		return !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++	}
++	SG(read_post_bytes) += bytes;
++	return php_suhosin_http_body_size(SG(read_post_bytes));
++}
++
++static void php_suhosin_http_raw_header(zend_suhosin_http_source source, const char *input)
++{
++	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
++	if (limits && input && strlen(input) > limits->raw_bytes[source]) {
++		php_suhosin_http_reject(source, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++	}
++}
++
+ SAPI_API void sapi_handle_post(void *arg)
+ {
+ 	if (SG(request_info).post_entry && SG(request_info).content_type_dup) {
+-		SG(request_info).post_entry->post_handler(SG(request_info).content_type_dup, arg);
++		if (!php_suhosin_http_rejected()) {
++			SG(request_info).post_entry->post_handler(SG(request_info).content_type_dup, arg);
++		}
+ 		efree(SG(request_info).content_type_dup);
+ 		SG(request_info).content_type_dup = NULL;
+ 
+@@ -145,6 +257,14 @@ SAPI_API void sapi_handle_post(void *arg)
+ 
+ SAPI_API void sapi_read_post_data(void)
+ {
++	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
++	if (limits) {
++		/* Content-Length is only an early check. Actual input is charged at the reader. */
++		uint64_t advertised = MAX((zend_long) 0, SG(request_info).content_length);
++		if (!php_suhosin_http_body_size(MAX(advertised, (uint64_t) SG(read_post_bytes)))) {
++			return;
++		}
++	}
+ 	sapi_post_entry *post_entry;
+ 	uint32_t content_type_length = (uint32_t)strlen(SG(request_info).content_type);
+ 	char *content_type = estrndup(SG(request_info).content_type, content_type_length);
+@@ -175,6 +295,16 @@ SAPI_API void sapi_read_post_data(void)
+ 	/* now try to find an appropriate POST content handler */
+ 	if ((post_entry = zend_hash_str_find_ptr(&SG(known_post_content_types), content_type,
+ 			content_type_length)) != NULL) {
++		if (UNEXPECTED(php_suhosin_http_post_enabled(limits)
++				&& ((zend_binary_strcmp(content_type, content_type_length, ZEND_STRL(DEFAULT_POST_CONTENT_TYPE)) == 0
++					&& (post_entry->post_handler != php_std_post_handler
++						|| post_entry->post_reader != sapi_read_standard_form_data))
++					|| (zend_binary_strcmp(content_type, content_type_length, ZEND_STRL(MULTIPART_CONTENT_TYPE)) == 0
++						&& (post_entry->post_handler != rfc1867_post_handler || post_entry->post_reader))))) {
++			php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_INTERNAL);
++			efree(content_type);
++			return;
++		}
+ 		/* found one, register it for use */
+ 		SG(request_info).post_entry = post_entry;
+ 		post_reader_func = post_entry->post_reader;
+@@ -217,7 +347,9 @@ SAPI_API size_t sapi_read_post_block(char *buffer, size_t buflen)
+ 
+ 	if (read_bytes > 0) {
+ 		/* gogo */
+-		SG(read_post_bytes) += read_bytes;
++		if (UNEXPECTED(!php_suhosin_http_record_body(read_bytes))) {
++			return 0;
++		}
+ 	}
+ 	if (read_bytes < buflen) {
+ 		/* done */
+@@ -247,6 +379,9 @@ SAPI_API SAPI_POST_READER_FUNC(sapi_read_standard_form_data)
+ 			char buffer[SAPI_POST_BLOCK_SIZE];
+ 
+ 			read_bytes = sapi_read_post_block(buffer, SAPI_POST_BLOCK_SIZE);
++			if (UNEXPECTED(php_suhosin_http_rejected())) {
++				break;
++			}
+ 
+ 			if (read_bytes > 0) {
+ 				if (php_stream_write(SG(request_info).request_body, buffer, read_bytes) != read_bytes) {
+@@ -267,6 +402,11 @@ SAPI_API SAPI_POST_READER_FUNC(sapi_read_standard_form_data)
+ 				break;
+ 			}
+ 		}
++		if (UNEXPECTED(php_suhosin_http_rejected())) {
++			php_stream_close(SG(request_info).request_body);
++			SG(request_info).request_body = NULL;
++			return;
++		}
+ 		php_stream_rewind(SG(request_info).request_body);
+ 	}
+ }
+@@ -404,6 +544,7 @@ SAPI_API void sapi_activate_headers_only(void)
+ 
+ SAPI_API void sapi_activate(void)
+ {
++	http_state = (php_suhosin_http_state) { .initial = zend_suhosin_http_policy() != NULL };
+ 	zend_llist_init(&SG(sapi_headers).headers, sizeof(sapi_header_struct), (void (*)(void *)) sapi_free_header, 0);
+ 	SG(sapi_headers).send_default_content_type = 1;
+ 
+@@ -438,6 +579,11 @@ SAPI_API void sapi_activate(void)
+ 
+ 	/* Handle request method */
+ 	if (SG(server_context)) {
++		if (UNEXPECTED(http_state.initial && (sapi_module.treat_data != php_default_treat_data
++				|| sapi_module.input_filter != php_default_input_filter))) {
++			php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_INTERNAL);
++		}
++		php_suhosin_http_raw_header(ZEND_SUHOSIN_HTTP_QUERY, SG(request_info).query_string);
+ 		if (PG(enable_post_data_reading)
+ 		&& 	SG(request_info).content_type
+ 		&&  SG(request_info).request_method
+@@ -451,6 +597,7 @@ SAPI_API void sapi_activate(void)
+ 
+ 		/* Cookies */
+ 		SG(request_info).cookie_data = sapi_module.read_cookies();
++		php_suhosin_http_raw_header(ZEND_SUHOSIN_HTTP_COOKIE, SG(request_info).cookie_data);
+ 	}
+ 	if (sapi_module.activate) {
+ 		sapi_module.activate();
+@@ -471,6 +618,7 @@ static void sapi_send_headers_free(void)
+ 
+ SAPI_API void sapi_deactivate_module(void)
+ {
++	http_state = (php_suhosin_http_state) { 0 };
+ 	zend_llist_destroy(&SG(sapi_headers).headers);
+ 	if (SG(request_info).request_body) {
+ 		SG(request_info).request_body = NULL;
+diff --git a/main/main.c b/main/main.c
+index a0d9b68..73bd454 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -43,6 +43,7 @@
+ #include "zend_types.h"
+ #include "zend_extensions.h"
+ #include "zend_suhosin.h"
++#include "php_suhosin_http.h"
+ #include "php_ini.h"
+ #include "php_globals.h"
+ #include "php_main.h"
+@@ -1914,9 +1915,16 @@ zend_result php_request_startup(void)
+ 		/* We turn this off in php_execute_script() */
+ 		/* PG(during_request_startup) = 0; */
+ 
+-		php_hash_environment();
+-		zend_activate_modules();
+-		PG(modules_activated)=1;
++		if (EXPECTED(!php_suhosin_http_status())) {
++			php_hash_environment();
++		} else {
++			memset(PG(http_globals), 0, sizeof(PG(http_globals)));
++		}
++		php_suhosin_http_finish_initial();
++		if (EXPECTED(!php_suhosin_http_status())) {
++			zend_activate_modules();
++			PG(modules_activated) = 1;
++		}
+ 	} zend_catch {
+ 		retval = FAILURE;
+ 	} zend_end_try();
+diff --git a/main/php_suhosin_http.h b/main/php_suhosin_http.h
+new file mode 100644
+index 0000000..f9ae3cc
+--- /dev/null
++++ b/main/php_suhosin_http.h
+@@ -0,0 +1,99 @@
++/*
++  +----------------------------------------------------------------------+
++  | Copyright © The PHP Group and Contributors.                          |
++  +----------------------------------------------------------------------+
++  | This source file is subject to the Modified BSD License that is      |
++  | bundled with this package in the file LICENSE, and is available      |
++  | through the World Wide Web at <https://www.php.net/license/>.        |
++  |                                                                      |
++  | SPDX-License-Identifier: BSD-3-Clause                                |
++  +----------------------------------------------------------------------+
++*/
++
++#ifndef PHP_SUHOSIN_HTTP_H
++#define PHP_SUHOSIN_HTTP_H
++
++#include "zend_suhosin.h"
++
++typedef struct {
++	const zend_suhosin_http_limits *limits;
++	zend_suhosin_http_source source;
++	uint64_t fields;
++	uint64_t decoded;
++	HashTable path_sources;
++	bool path_sources_initialized;
++} php_suhosin_http_budget;
++
++bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason);
++bool php_suhosin_http_rejected(void);
++void php_suhosin_register_input(const char *name, const char *value, size_t length,
++	zval *array, php_suhosin_http_budget *budget, const char *raw, size_t raw_len);
++size_t php_suhosin_url_decoded_length(const char *src, size_t len);
++
++static zend_always_inline void php_suhosin_http_budget_release(php_suhosin_http_budget *budget)
++{
++	if (budget->path_sources_initialized) {
++		zend_hash_destroy(&budget->path_sources);
++	}
++}
++int php_suhosin_http_status(void);
++void php_suhosin_http_finish_initial(void);
++void php_suhosin_http_begin_explicit(void);
++bool php_suhosin_http_finish_explicit(void);
++bool php_suhosin_http_record_body(size_t bytes);
++const zend_suhosin_http_limits *php_suhosin_http_current(void);
++
++static zend_always_inline const zend_suhosin_http_limits *php_suhosin_http_field_limits(zend_suhosin_http_source source)
++{
++	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
++	return limits && (limits->field_sources & (1u << source)) ? limits : NULL;
++}
++
++static zend_always_inline bool php_suhosin_http_post_enabled(const zend_suhosin_http_limits *limits)
++{
++	return limits && (limits->raw_bytes[ZEND_SUHOSIN_HTTP_POST] != UINT64_MAX
++		|| (limits->field_sources & (1u << ZEND_SUHOSIN_HTTP_POST)) || limits->multipart.enabled);
++}
++
++static zend_always_inline bool php_suhosin_http_charge(uint64_t *total, uint64_t delta, uint64_t limit)
++{
++	if (UNEXPECTED(delta > UINT64_MAX - *total)) {
++		*total = UINT64_MAX;
++		return false;
++	}
++	*total += delta;
++	return *total <= limit;
++}
++
++static zend_always_inline bool php_suhosin_http_start_field(php_suhosin_http_budget *budget, uint64_t native_limit)
++{
++	if (!budget->limits) {
++		return true;
++	}
++	/* A violation is reported once at the first relevant terminal check. */
++	uint64_t limit = MIN(native_limit, budget->limits->fields[budget->source].fields);
++	return php_suhosin_http_charge(&budget->fields, 1, limit)
++		|| !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_FIELDS);
++}
++
++static zend_always_inline bool php_suhosin_http_field_bytes(php_suhosin_http_budget *budget, size_t name, size_t value)
++{
++	const zend_suhosin_http_fields *limits = &budget->limits->fields[budget->source];
++	if (name > limits->name_bytes && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_NAME_BYTES)) {
++		return false;
++	}
++	if (value > limits->value_bytes && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES)) {
++		return false;
++	}
++	bool name_ok = php_suhosin_http_charge(&budget->decoded, name, limits->decoded_bytes);
++	bool value_ok = php_suhosin_http_charge(&budget->decoded, value, limits->decoded_bytes);
++	return (name_ok && value_ok) || !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES);
++}
++
++static zend_always_inline bool php_suhosin_http_depth(const php_suhosin_http_budget *budget, uint64_t depth)
++{
++	return !budget || depth <= budget->limits->fields[budget->source].depth
++		|| !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH);
++}
++
++#endif
+diff --git a/main/php_variables.c b/main/php_variables.c
+index b510ea0..dd2edb1 100644
+--- a/main/php_variables.c
++++ b/main/php_variables.c
+@@ -19,6 +19,7 @@
+ #include "ext/standard/credits.h"
+ #include "zend_smart_str.h"
+ #include "php_variables.h"
++#include "php_suhosin_http.h"
+ #include "php_globals.h"
+ #include "php_content_types.h"
+ #include "SAPI.h"
+@@ -103,13 +104,58 @@ static bool php_is_forbidden_variable_name(const char *mangled_name, size_t mang
+ 	return false;
+ }
+ 
+-PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *track_vars_array)
++/* Encode the keys selected by PHP while traversing its input tree.  Integer
++ * indexes (including appends) and string indexes have separate namespaces. */
++static void php_suhosin_http_path_segment(smart_str *path, const HashTable *array, const char *key, size_t length)
++{
++	zend_ulong index;
++	if (!key) {
++		index = array->nNextFreeElement == ZEND_LONG_MIN ? 0 : (zend_ulong) array->nNextFreeElement;
++	} else if (!ZEND_HANDLE_NUMERIC_STR(key, length, index)) {
++		smart_str_appendc(path, 's');
++		smart_str_appendl(path, (const char *) &length, sizeof(length));
++		smart_str_appendl(path, key, length);
++		return;
++	}
++	smart_str_appendc(path, 'i');
++	smart_str_appendl(path, (const char *) &index, sizeof(index));
++}
++
++static zend_suhosin_http_reason php_suhosin_http_duplicate_reason(const php_suhosin_http_budget *budget,
++	zend_string *path, const char *raw, size_t raw_len)
++{
++	if (path && budget->path_sources_initialized) {
++		const zval *previous = zend_hash_find(&budget->path_sources, path);
++		if (previous && !zend_string_equals_cstr(Z_STR_P(previous), raw, raw_len)) {
++			return ZEND_SUHOSIN_HTTP_NORMALIZED_COLLISION;
++		}
++	}
++	return ZEND_SUHOSIN_HTTP_DUPLICATE;
++}
++
++static void php_suhosin_http_record_path(php_suhosin_http_budget *budget, zend_string *path,
++	const char *raw, size_t raw_len)
++{
++	if (!budget->path_sources_initialized) {
++		zend_hash_init(&budget->path_sources, 0, NULL, ZVAL_PTR_DTOR, false);
++		budget->path_sources_initialized = true;
++	}
++	zval spelling;
++	ZVAL_STRINGL(&spelling, raw, raw_len);
++	zend_hash_update(&budget->path_sources, path, &spelling);
++}
++
++static void php_register_variable_internal(const char *var_name, zval *val, zval *track_vars_array,
++	php_suhosin_http_budget *budget, const char *raw, size_t raw_len)
+ {
+ 	char *p = NULL;
+ 	char *ip = NULL;		/* index pointer */
+ 	char *index;
+ 	char *var, *var_orig;
+ 	size_t var_len, index_len;
++	uint64_t depth = 1;
++	smart_str path = { 0 };
++	bool track_path = raw && budget && budget->limits->forbid_duplicate;
+ 	zval gpc_element, *gpc_element_p;
+ 	bool is_array = 0;
+ 	HashTable *symtable1 = NULL;
+@@ -155,8 +201,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 
+ 	if (var_len==0) { /* empty variable name, or variable name with a space in it */
+ 		zval_ptr_dtor_nogc(val);
+-		free_alloca(var_orig, use_heap);
+-		return;
++		goto release_path;
+ 	}
+ 
+ 	if (var_len == sizeof("this")-1 && EG(current_execute_data)) {
+@@ -169,8 +214,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 					if (memcmp(var, "this", sizeof("this")-1) == 0) {
+ 						zend_throw_error(NULL, "Cannot re-assign $this");
+ 						zval_ptr_dtor_nogc(val);
+-						free_alloca(var_orig, use_heap);
+-						return;
++						goto release_path;
+ 					}
+ 				}
+ 				break;
+@@ -184,8 +228,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 		var_len == sizeof("GLOBALS")-1 &&
+ 		!memcmp(var, "GLOBALS", sizeof("GLOBALS")-1)) {
+ 		zval_ptr_dtor_nogc(val);
+-		free_alloca(var_orig, use_heap);
+-		return;
++		goto release_path;
+ 	}
+ 
+ 	index = var;
+@@ -197,7 +240,10 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 			char *index_s;
+ 			size_t new_idx_len = 0;
+ 
+-			if(++nest_level > PG(max_input_nesting_level)) {
++			if (++nest_level > PG(max_input_nesting_level)) {
++				if (budget && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH)) {
++					goto reject_variable;
++				}
+ 				HashTable *ht;
+ 				/* too many levels of nesting */
+ 
+@@ -213,15 +259,13 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 				if (!PG(display_errors)) {
+ 					php_error_docref(NULL, E_WARNING, "Input variable nesting level exceeded " ZEND_LONG_FMT ". To increase the limit change max_input_nesting_level in php.ini.", PG(max_input_nesting_level));
+ 				}
+-				free_alloca(var_orig, use_heap);
+-				return;
++				goto release_path;
+ 			}
+ 
+ 			/* Each level retains an array, so stop once over the limit. */
+ 			if (ZEND_HAS_OOM()) {
+ 				zval_ptr_dtor_nogc(val);
+-				free_alloca(var_orig, use_heap);
+-				return;
++				goto release_path;
+ 			}
+ 
+ 			ip++;
+@@ -248,25 +292,28 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 						index_len = strlen(index);
+ 					}
+ 					goto plain_var;
+-					return;
+ 				}
+ 				*ip = 0;
+ 				new_idx_len = strlen(index_s);
+ 			}
+ 
++			if (!php_suhosin_http_depth(budget, depth)) {
++				goto reject_variable;
++			}
++			if (track_path) {
++				php_suhosin_http_path_segment(&path, symtable1, index, index_len);
++			}
+ 			if (!index) {
+ 				array_init_singleton(&gpc_element);
+ 				if ((gpc_element_p = zend_hash_next_index_insert(symtable1, &gpc_element)) == NULL) {
+ 					zend_array_destroy(Z_ARR(gpc_element));
+ 					zval_ptr_dtor_nogc(val);
+-					free_alloca(var_orig, use_heap);
+-					return;
++					goto release_path;
+ 				}
+ 			} else {
+ 				if (php_is_forbidden_variable_name(index, index_len, var_name)) {
+ 					zval_ptr_dtor_nogc(val);
+-					free_alloca(var_orig, use_heap);
+-					return;
++					goto release_path;
+ 				}
+ 
+ 				gpc_element_p = zend_symtable_str_find(symtable1, index, index_len);
+@@ -279,6 +326,10 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 						gpc_element_p = Z_INDIRECT_P(gpc_element_p);
+ 					}
+ 					if (Z_TYPE_P(gpc_element_p) != IS_ARRAY) {
++						if (budget && budget->limits->forbid_collision
++								&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_COLLISION)) {
++							goto reject_variable;
++						}
+ 						zval_ptr_dtor_nogc(gpc_element_p);
+ 						array_init_singleton(gpc_element_p);
+ 					} else {
+@@ -287,6 +338,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 				}
+ 			}
+ 			symtable1 = Z_ARRVAL_P(gpc_element_p);
++			depth++;
+ 			/* ip pointed to the '[' character, now obtain the key */
+ 			index = index_s;
+ 			index_len = new_idx_len;
+@@ -301,17 +353,36 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 		}
+ 	} else {
+ plain_var:
++		if (!php_suhosin_http_depth(budget, depth)) {
++			goto reject_variable;
++		}
++		if (track_path) {
++			php_suhosin_http_path_segment(&path, symtable1, index, index_len);
++			smart_str_0(&path);
++		}
+ 		if (!index) {
+ 			if (zend_hash_next_index_insert(symtable1, val) == NULL) {
+ 				zval_ptr_dtor_nogc(val);
++				goto release_path;
+ 			}
+ 		} else {
+ 			if (php_is_forbidden_variable_name(index, index_len, var_name)) {
+ 				zval_ptr_dtor_nogc(val);
+-				free_alloca(var_orig, use_heap);
+-				return;
++				goto release_path;
+ 			}
+ 
++			if (budget && (budget->limits->forbid_collision || budget->limits->forbid_duplicate)) {
++				const zval *existing = zend_symtable_str_find(symtable1, index, index_len);
++				if (existing) {
++					bool array = Z_TYPE_P(existing) == IS_ARRAY;
++					if ((array ? budget->limits->forbid_collision : budget->limits->forbid_duplicate)
++							&& php_suhosin_http_reject(budget->source,
++								array ? ZEND_SUHOSIN_HTTP_COLLISION
++									: php_suhosin_http_duplicate_reason(budget, path.s, raw, raw_len))) {
++						goto reject_variable;
++					}
++				}
++			}
+ 			zend_ulong idx;
+ 
+ 			/*
+@@ -324,6 +395,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 				symtable1 == Z_ARRVAL(PG(http_globals)[TRACK_VARS_COOKIE]) &&
+ 				zend_symtable_str_exists(symtable1, index, index_len)) {
+ 				zval_ptr_dtor_nogc(val);
++				goto release_path;
+ 			} else if (ZEND_HANDLE_NUMERIC_STR(index, index_len, idx)) {
+ 				zend_hash_index_update(symtable1, idx, val);
+ 			} else {
+@@ -331,14 +403,37 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
+ 			}
+ 		}
+ 	}
++	if (track_path) {
++		php_suhosin_http_record_path(budget, path.s, raw, raw_len);
++	}
++	goto release_path;
++
++reject_variable:
++	zval_ptr_dtor_nogc(val);
++release_path:
++	smart_str_free(&path);
+ 	free_alloca(var_orig, use_heap);
+ }
+ 
++PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *track_vars_array)
++{
++	php_register_variable_internal(var_name, val, track_vars_array, NULL, NULL, 0);
++}
++
++void php_suhosin_register_input(const char *name, const char *value, size_t length, zval *array,
++	php_suhosin_http_budget *budget, const char *raw, size_t raw_len)
++{
++	zval entry;
++	ZVAL_STRINGL_FAST(&entry, value, length);
++	php_register_variable_internal(name, &entry, array, budget, raw, raw_len);
++}
++
+ typedef struct post_var_data {
+ 	smart_str str;
+ 	char *ptr;
+ 	char *end;
+ 	uint64_t cnt;
++	php_suhosin_http_budget budget;
+ 
+ 	/* Bytes in ptr that have already been scanned for '&' */
+ 	size_t already_scanned;
+@@ -365,6 +460,10 @@ static bool add_post_var(zval *arr, post_var_data_t *var, bool eof)
+ 		}
+ 	}
+ 
++	if (var->budget.limits && !php_suhosin_http_start_field(&var->budget,
++			REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars)))) {
++		return false;
++	}
+ 	ksep = memchr(var->ptr, '=', vsep - var->ptr);
+ 	if (ksep) {
+ 		*ksep = '\0';
+@@ -378,19 +477,43 @@ static bool add_post_var(zval *arr, post_var_data_t *var, bool eof)
+ 		vlen = 0;
+ 	}
+ 
+-	php_url_decode(var->ptr, klen);
++	bool track_path = var->budget.limits && var->budget.limits->forbid_duplicate;
++	size_t raw_len = klen;
++	klen = track_path ? php_suhosin_url_decoded_length(var->ptr, klen) : php_url_decode(var->ptr, klen);
++	if (var->budget.limits) {
++		/* Decode in PHP's existing buffer and check the actual decoded sizes
++		 * before duplicating a field's bytes or inserting it into the tree. */
++		if (vlen) {
++			vlen = php_url_decode(ksep, vlen);
++		}
++		if (!php_suhosin_http_field_bytes(&var->budget, klen, vlen)) {
++			return false;
++		}
++	}
+ 
+ 	val = estrndup(ksep, vlen);
+ 	if (ZEND_HAS_OOM()) {
+ 		efree(val);
+ 		return 0;
+ 	}
+-	if (vlen) {
++	if (vlen && !var->budget.limits) {
+ 		vlen = php_url_decode(val, vlen);
+ 	}
+ 
+-	if (sapi_module.input_filter(PARSE_POST, var->ptr, &val, vlen, &new_vlen)) {
+-		php_register_variable_safe(var->ptr, val, new_vlen, arr);
++	char *name = var->ptr;
++	if (track_path) {
++		name = emalloc(klen + 1);
++		php_url_decode_ex(name, var->ptr, raw_len);
++	}
++	if (sapi_module.input_filter(PARSE_POST, name, &val, vlen, &new_vlen)) {
++		if (var->budget.limits) {
++			php_suhosin_register_input(name, val, new_vlen, arr, &var->budget, track_path ? var->ptr : NULL, raw_len);
++		} else {
++			php_register_variable_safe(name, val, new_vlen, arr);
++		}
++	}
++	if (track_path) {
++		efree(name);
+ 	}
+ 	if (ZEND_HAS_OOM()) {
+ 		efree(val);
+@@ -410,6 +533,9 @@ static inline zend_result add_post_vars(zval *arr, post_var_data_t *vars, bool e
+ 	vars->ptr = ZSTR_VAL(vars->str.s);
+ 	vars->end = ZSTR_VAL(vars->str.s) + ZSTR_LEN(vars->str.s);
+ 	while (add_post_var(arr, vars, eof)) {
++		if (UNEXPECTED(php_suhosin_http_rejected())) {
++			return FAILURE;
++		}
+ 		if (++vars->cnt > max_vars) {
+ 			php_error_docref(NULL, E_WARNING,
+ 					"Input variables exceeded %" PRIu64 ". "
+@@ -425,6 +551,9 @@ static inline zend_result add_post_vars(zval *arr, post_var_data_t *vars, bool e
+ 		return FAILURE;
+ 	}
+ 
++	if (UNEXPECTED(php_suhosin_http_rejected())) {
++		return FAILURE;
++	}
+ 	if (!eof && ZSTR_VAL(vars->str.s) != vars->ptr) {
+ 		memmove(ZSTR_VAL(vars->str.s), vars->ptr, ZSTR_LEN(vars->str.s) = vars->end - vars->ptr);
+ 	}
+@@ -444,6 +573,8 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
+ 
+ 	if (s && SUCCESS == php_stream_rewind(s)) {
+ 		memset(&post_data, 0, sizeof(post_data));
++		post_data.budget.limits = php_suhosin_http_field_limits(ZEND_SUHOSIN_HTTP_POST);
++		post_data.budget.source = ZEND_SUHOSIN_HTTP_POST;
+ 
+ 		while (!php_stream_eof(s)) {
+ 			char buf[SAPI_POST_HANDLER_BUFSIZ] = {0};
+@@ -452,14 +583,8 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
+ 			if (len > 0) {
+ 				smart_str_appendl(&post_data.str, buf, len);
+ 
+-				if (ZEND_HAS_OOM()) {
+-					smart_str_free(&post_data.str);
+-					return;
+-				}
+-
+-				if (SUCCESS != add_post_vars(arr, &post_data, 0)) {
+-					smart_str_free(&post_data.str);
+-					return;
++				if (ZEND_HAS_OOM() || SUCCESS != add_post_vars(arr, &post_data, 0)) {
++					goto release_post;
+ 				}
+ 			}
+ 
+@@ -470,8 +595,10 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
+ 
+ 		if (post_data.str.s) {
+ 			add_post_vars(arr, &post_data, 1);
+-			smart_str_free(&post_data.str);
+ 		}
++release_post:
++		smart_str_free(&post_data.str);
++		php_suhosin_http_budget_release(&post_data.budget);
+ 	}
+ }
+ #undef SAPI_POST_HANDLER_BUFSIZ
+@@ -486,11 +613,16 @@ SAPI_API SAPI_INPUT_FILTER_FUNC(php_default_input_filter)
+ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ {
+ 	char *res = NULL, *var, *val, *separator = NULL;
+-	const char *c_var;
++	const char *c_var = NULL;
+ 	zval array;
+ 	int free_buffer = 0;
+ 	char *strtok_buf = NULL;
+ 	zend_long count = 0;
++	php_suhosin_http_budget budget = { 0 };
++	if (arg == PARSE_GET || arg == PARSE_COOKIE) {
++		budget.source = arg == PARSE_GET ? ZEND_SUHOSIN_HTTP_QUERY : ZEND_SUHOSIN_HTTP_COOKIE;
++		budget.limits = php_suhosin_http_field_limits(budget.source);
++	}
+ 
+ 	ZVAL_UNDEF(&array);
+ 	switch (arg) {
+@@ -523,6 +655,10 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ 		return;
+ 	}
+ 
++	if ((arg == PARSE_GET || arg == PARSE_COOKIE) && php_suhosin_http_rejected()) {
++		return;
++	}
++
+ 	if (arg == PARSE_GET) {		/* GET data */
+ 		c_var = SG(request_info).query_string;
+ 		if (c_var && *c_var) {
+@@ -563,7 +699,12 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ 	while (var) {
+ 		size_t val_len;
+ 		size_t new_val_len;
++		bool discarded_cookie = false;
++		zend_long max_input_vars = REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars));
+ 
++		if (budget.limits && !php_suhosin_http_start_field(&budget, MAX(max_input_vars, (zend_long) 0))) {
++			break;
++		}
+ 		val = strchr(var, '=');
+ 
+ 		if (arg == PARSE_COOKIE) {
+@@ -572,12 +713,21 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ 				var++;
+ 			}
+ 			if (var == val || *var == '\0') {
+-				goto next_cookie;
++				if (!budget.limits) {
++					goto next_cookie;
++				}
++				discarded_cookie = true;
+ 			}
+ 		}
+ 
+-		zend_long max_input_vars = REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars));
+-		if (++count > max_input_vars) {
++		/* GET and Cookie are parsed in a copy of the original SAPI bytes. */
++		const char *raw = NULL;
++		size_t raw_len = 0;
++		if (budget.limits && budget.limits->forbid_duplicate) {
++			raw = c_var + (var - res);
++			raw_len = val ? (size_t) (val - var) : strlen(var);
++		}
++		if (!discarded_cookie && ++count > max_input_vars) {
+ 			php_error_docref(NULL, E_WARNING, "Input variables exceeded " ZEND_LONG_FMT ". To increase the limit change max_input_vars in php.ini.", max_input_vars);
+ 			break;
+ 		}
+@@ -596,14 +746,35 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ 			val_len =  0;
+ 		}
+ 
+-		val = estrndup(val, val_len);
+-		if (arg != PARSE_COOKIE) {
+-			php_url_decode(var, strlen(var));
++		if (budget.limits) {
++			size_t name_len = strlen(var);
++			if (arg != PARSE_COOKIE) {
++				name_len = php_url_decode(var, name_len);
++			}
++			if (!php_suhosin_http_field_bytes(&budget, name_len, val_len)) {
++				break;
++			}
++			if (discarded_cookie) {
++				goto next_cookie;
++			}
++			val = estrndup(val, val_len);
++		} else {
++			val = estrndup(val, val_len);
++			if (arg != PARSE_COOKIE) {
++				php_url_decode(var, strlen(var));
++			}
+ 		}
+ 		if (sapi_module.input_filter(arg, var, &val, val_len, &new_val_len)) {
+-			php_register_variable_safe(var, val, new_val_len, &array);
++			if (budget.limits) {
++				php_suhosin_register_input(var, val, new_val_len, &array, &budget, raw, raw_len);
++			} else {
++				php_register_variable_safe(var, val, new_val_len, &array);
++			}
+ 		}
+ 		efree(val);
++		if (UNEXPECTED(budget.limits && php_suhosin_http_rejected())) {
++			break;
++		}
+ next_cookie:
+ 		var = php_strtok_r(NULL, separator, &strtok_buf);
+ 	}
+@@ -611,6 +782,7 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
+ 	if (free_buffer) {
+ 		efree(res);
+ 	}
++	php_suhosin_http_budget_release(&budget);
+ }
+ 
+ static zend_always_inline int valid_environment_name(const char *name, const char *end)
+diff --git a/main/rfc1867.c b/main/rfc1867.c
+index ea9446b..f7c4550 100644
+--- a/main/rfc1867.c
++++ b/main/rfc1867.c
+@@ -25,6 +25,8 @@
+ #include "zend_globals.h"
+ #include "php_globals.h"
+ #include "php_variables.h"
++#include "php_suhosin_http.h"
++#include "zend_ini.h"
+ #include "rfc1867.h"
+ #include "zend_smart_string.h"
+ #include "zend_exceptions.h"
+@@ -184,6 +186,22 @@ PHPAPI void destroy_uploaded_files_hash(void) /* {{{ */
+ 
+ #define FILLUNIT (1024 * 5)
+ 
++typedef struct {
++	const zend_suhosin_http_multipart *limits;
++	uint64_t parts;
++	uint64_t files;
++	uint64_t parts_limit;
++	uint64_t files_limit;
++	uint64_t file_limit;
++	uint64_t file_bytes;
++	uint64_t total_file_bytes;
++	size_t line_bytes;
++	size_t line_ending;
++	bool in_file;
++	bool found_close;
++	bool expect_boundary;
++} multipart_budget;
++
+ typedef struct {
+ 
+ 	/* read buffer */
+@@ -196,6 +214,7 @@ typedef struct {
+ 	char *boundary;
+ 	char *boundary_next;
+ 	int  boundary_next_len;
++	multipart_budget budget;
+ 
+ 	const zend_encoding *input_encoding;
+ 	const zend_encoding **detect_order;
+@@ -215,6 +234,10 @@ static int fill_buffer(multipart_buffer *self)
+ {
+ 	int bytes_to_read, total_read = 0, actual_read = 0;
+ 
++	if (UNEXPECTED(php_suhosin_http_rejected())) {
++		return 0;
++	}
++
+ 	/* shift the existing data if necessary */
+ 	if (self->bytes_in_buffer > 0 && self->buf_begin != self->buffer) {
+ 		memmove(self->buffer, self->buf_begin, self->bytes_in_buffer);
+@@ -239,8 +262,10 @@ static int fill_buffer(multipart_buffer *self)
+ 
+ 		/* update the buffer length */
+ 		if (actual_read > 0) {
++			if (UNEXPECTED(!php_suhosin_http_record_body(actual_read))) {
++				return 0;
++			}
+ 			self->bytes_in_buffer += actual_read;
+-			SG(read_post_bytes) += actual_read;
+ 			total_read += actual_read;
+ 			bytes_to_read -= actual_read;
+ 		} else {
+@@ -306,8 +331,11 @@ static char *next_line(multipart_buffer *self)
+ 
+ 	if (ptr) {	/* LF found */
+ 
++		self->budget.line_bytes = ptr - line + 1;
++		self->budget.line_ending = (ptr > line && ptr[-1] == '\r') ? 2 : 1;
++
+ 		/* terminate the string, remove CRLF */
+-		if ((ptr - line) > 0 && *(ptr-1) == '\r') {
++		if (self->budget.line_ending == 2) {
+ 			*(ptr-1) = 0;
+ 		} else {
+ 			*ptr = 0;
+@@ -324,6 +352,8 @@ static char *next_line(multipart_buffer *self)
+ 			return NULL;
+ 		}
+ 		/* return entire buffer as a partial line */
++		self->budget.line_bytes = self->bufsize;
++		self->budget.line_ending = 0;
+ 		line[self->bufsize] = 0;
+ 		self->bytes_in_buffer = 0;
+ 		/* Let fill_buffer() handle the reset of self->buf_begin */
+@@ -339,7 +369,7 @@ static char *get_line(multipart_buffer *self)
+ 
+ 	if (!ptr) {
+ 		fill_buffer(self);
+-		ptr = next_line(self);
++		ptr = php_suhosin_http_rejected() ? NULL : next_line(self);
+ 	}
+ 
+ 	return ptr;
+@@ -356,21 +386,86 @@ static void php_free_hdr_entry(mime_header_entry *h)
+ 	}
+ }
+ 
++static bool multipart_reject(zend_suhosin_http_reason reason)
++{
++	return php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, reason);
++}
++
++static bool multipart_file_payload(multipart_budget *budget, size_t bytes)
++{
++	const zend_suhosin_http_multipart *limits = budget->limits;
++	if (!budget->in_file || !bytes) {
++		return true;
++	}
++	bool file_ok = php_suhosin_http_charge(&budget->file_bytes, bytes, budget->file_limit);
++	bool total_ok = php_suhosin_http_charge(&budget->total_file_bytes, bytes, limits->files_total_bytes);
++	if (!file_ok && multipart_reject(ZEND_SUHOSIN_HTTP_FILE_BYTES)) {
++		return false;
++	}
++	return total_ok || !multipart_reject(ZEND_SUHOSIN_HTTP_FILES_BYTES);
++}
++
++static bool multipart_closing_line(const char *line, size_t length, const char *boundary, size_t boundary_len)
++{
++	return length == boundary_len + 2 && !memcmp(line, boundary, boundary_len)
++		&& line[boundary_len] == '-' && line[boundary_len + 1] == '-';
++}
++
+ /* finds a boundary */
+ static int find_boundary(multipart_buffer *self, char *boundary)
+ {
+ 	char *line;
++	multipart_budget *budget = &self->budget;
++	size_t boundary_len = budget->limits ? strlen(boundary) : 0;
++	size_t previous_ending = 0;
+ 
+-	/* loop through lines */
+-	while( (line = get_line(self)) )
+-	{
+-		/* finished if we found the boundary */
++	while ((line = get_line(self))) {
++		if (!budget->limits) {
++			if (!strcmp(line, boundary)) {
++				return 1;
++			}
++			continue;
++		}
++
++		size_t length = budget->line_bytes - budget->line_ending;
++		if (multipart_closing_line(line, length, boundary, boundary_len)) {
++			budget->found_close = true;
++			budget->in_file = false;
++			budget->expect_boundary = false;
++			previous_ending = 0;
++			continue;
++		}
+ 		if (!strcmp(line, boundary)) {
++			if (budget->limits->reject_incomplete && (budget->found_close || length != boundary_len)
++					&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++				return 0;
++			}
++			budget->found_close = false;
++			budget->in_file = false;
++			budget->expect_boundary = false;
+ 			return 1;
+ 		}
+-	}
+ 
+-	/* didn't find the boundary */
++		/* A cancelled or skipped upload still has payload. The preceding
++		 * line ending becomes payload only once this line is not a delimiter. */
++		if (!multipart_file_payload(budget, previous_ending + length)) {
++			return 0;
++		}
++		if (budget->limits->reject_incomplete && budget->expect_boundary && (length || previous_ending)
++				&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++			return 0;
++		}
++		previous_ending = budget->line_ending;
++	}
++	/* A closing delimiter is also valid at EOF without a trailing newline. */
++	if (budget->limits && !php_suhosin_http_rejected()) {
++		if (multipart_closing_line(self->buf_begin, self->bytes_in_buffer, boundary, boundary_len)) {
++			budget->found_close = true;
++			budget->in_file = false;
++		} else {
++			multipart_file_payload(budget, previous_ending + self->bytes_in_buffer);
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -395,9 +490,27 @@ static int multipart_buffer_headers(multipart_buffer *self, zend_llist *header)
+ 		return 0;
+ 	}
+ 
+-	/* get lines of text, or CRLF_CRLF */
++	multipart_budget *budget = &self->budget;
++	uint64_t header_bytes = 0;
++	if (budget->limits && !php_suhosin_http_charge(&budget->parts, 1, budget->parts_limit)
++			&& multipart_reject(ZEND_SUHOSIN_HTTP_PARTS)) {
++		return 0;
++	}
+ 
+-	while ((line = get_line(self)) && line[0] != '\0') {
++	/* get lines of text, or CRLF_CRLF */
++	while ((line = get_line(self))) {
++		if (budget->limits && !php_suhosin_http_charge(&header_bytes, budget->line_bytes,
++				budget->limits->header_bytes_per_part) && multipart_reject(ZEND_SUHOSIN_HTTP_HEADER_BYTES)) {
++			goto failed;
++		}
++		if (budget->limits && budget->limits->reject_incomplete
++				&& memchr(line, '\0', budget->line_bytes - budget->line_ending)
++				&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++			goto failed;
++		}
++		if (line[0] == '\0') {
++			break;
++		}
+ 		/* add header to table */
+ 		char *value = NULL;
+ 
+@@ -439,10 +552,22 @@ static int multipart_buffer_headers(multipart_buffer *self, zend_llist *header)
+ 		}
+ 
+ 		if (ZEND_HAS_OOM()) {
+-			goto oom;
++			goto failed;
+ 		}
+ 	}
+ 
++	if (budget->limits && !line) {
++		if (!php_suhosin_http_rejected() && !php_suhosin_http_charge(&header_bytes, self->bytes_in_buffer,
++				budget->limits->header_bytes_per_part)) {
++			multipart_reject(ZEND_SUHOSIN_HTTP_HEADER_BYTES);
++		}
++		if (budget->limits->reject_incomplete && !php_suhosin_http_rejected()) {
++			multipart_reject(ZEND_SUHOSIN_HTTP_INCOMPLETE);
++		}
++		if (php_suhosin_http_rejected()) {
++			goto failed;
++		}
++	}
+ 	if (buf_value.c && key) {
+ 		/* add the last one to the list */
+ 		smart_string_0(&buf_value);
+@@ -453,7 +578,7 @@ static int multipart_buffer_headers(multipart_buffer *self, zend_llist *header)
+ 
+ 	return 1;
+ 
+-oom:
++failed:
+ 	if (key) {
+ 		efree(key);
+ 	}
+@@ -516,47 +641,57 @@ static char *php_ap_getword(const zend_encoding *encoding, char **line, char sto
+ 	return res;
+ }
+ 
+-static char *substring_conf(char *start, size_t len, char quote)
++static size_t decode_conf(char *dest, const char *start, size_t len, char quote)
+ {
+-	char *result = emalloc(len + 1);
+-	char *resp = result;
+-	size_t i;
+-
+-	for (i = 0; i < len && start[i] != quote; ++i) {
++	size_t used = 0;
++	for (size_t i = 0; i < len && start[i] != quote; i++) {
+ 		if (start[i] == '\\' && (start[i + 1] == '\\' || (quote && start[i + 1] == quote))) {
+-			*resp++ = start[++i];
+-		} else {
+-			*resp++ = start[i];
++			i++;
+ 		}
++		if (dest) {
++			dest[used] = start[i];
++		}
++		used++;
++	}
++	return used;
++}
++
++static char *getword_conf_limited(char *str, const zend_suhosin_http_multipart *limits, bool filename)
++{
++	while (*str && isspace((unsigned char)*str)) {
++		str++;
+ 	}
+ 
+-	*resp = '\0';
++	char quote = 0;
++	const char *end;
++	if (*str == '"' || *str == '\'') {
++		quote = *str++;
++		end = str + strlen(str);
++	} else {
++		end = str;
++		while (*end && !isspace((unsigned char)*end)) {
++			end++;
++		}
++	}
++	size_t input_len = end - str;
++	size_t capacity = input_len;
++	if (limits) {
++		capacity = decode_conf(NULL, str, input_len, quote);
++		uint64_t limit = filename ? limits->filename_bytes : limits->field_name_bytes;
++		if (capacity > limit
++				&& multipart_reject(filename ? ZEND_SUHOSIN_HTTP_FILENAME_BYTES : ZEND_SUHOSIN_HTTP_PART_NAME_BYTES)) {
++			return NULL;
++		}
++	}
++	char *result = emalloc(capacity + 1);
++	size_t used = decode_conf(result, str, input_len, quote);
++	result[used] = '\0';
+ 	return result;
+ }
+ 
+ static char *php_ap_getword_conf(const zend_encoding *encoding, char *str)
+ {
+-	while (*str && isspace((unsigned char)*str)) {
+-		++str;
+-	}
+-
+-	if (!*str) {
+-		return estrdup("");
+-	}
+-
+-	if (*str == '"' || *str == '\'') {
+-		char quote = *str;
+-
+-		str++;
+-		return substring_conf(str, strlen(str), quote);
+-	} else {
+-		char *strend = str;
+-
+-		while (*strend && !isspace((unsigned char)*strend)) {
+-			++strend;
+-		}
+-		return substring_conf(str, (size_t)(strend - str), 0);
+-	}
++	return getword_conf_limited(str, NULL, false);
+ }
+ 
+ static char *php_ap_basename(const zend_encoding *encoding, char *path)
+@@ -618,6 +753,10 @@ static size_t multipart_buffer_read(multipart_buffer *self, char *buf, size_t by
+ 		fill_buffer(self);
+ 	}
+ 
++	if (UNEXPECTED(php_suhosin_http_rejected())) {
++		return 0;
++	}
++
+ 	/* look for a potential boundary match, only read data up to that point */
+ 	if ((bound = php_ap_memstr(self->buf_begin, self->bytes_in_buffer, self->boundary_next, self->boundary_next_len, 1))) {
+ 		max = bound - self->buf_begin;
+@@ -634,14 +773,17 @@ static size_t multipart_buffer_read(multipart_buffer *self, char *buf, size_t by
+ 	/* if we read any data... */
+ 	if (len > 0) {
+ 
++		if (bound && self->buf_begin[len - 1] == '\r') {
++			len--;
++		}
++		if (!multipart_file_payload(&self->budget, len)) {
++			return 0;
++		}
++
+ 		/* copy the data */
+ 		memcpy(buf, self->buf_begin, len);
+ 		buf[len] = 0;
+ 
+-		if (bound && len > 0 && buf[len-1] == '\r') {
+-			buf[--len] = 0;
+-		}
+-
+ 		/* update the buffer */
+ 		self->bytes_in_buffer -= (int)len;
+ 		self->buf_begin += len;
+@@ -654,12 +796,24 @@ static size_t multipart_buffer_read(multipart_buffer *self, char *buf, size_t by
+   XXX: this is horrible memory-usage-wise, but we only expect
+   to do this on small pieces of form data.
+ */
+-static char *multipart_buffer_read_body(multipart_buffer *self, size_t *len)
++static char *multipart_buffer_read_body(multipart_buffer *self, size_t *len,
++	php_suhosin_http_budget *budget)
+ {
+ 	char buf[FILLUNIT], *out=NULL;
+ 	size_t total_bytes=0, read_bytes=0;
+ 
+-	while((read_bytes = multipart_buffer_read(self, buf, sizeof(buf), NULL))) {
++	while ((read_bytes = multipart_buffer_read(self, buf, sizeof(buf), NULL))) {
++		if (budget->limits) {
++			const zend_suhosin_http_fields *limits = &budget->limits->fields[budget->source];
++			if ((read_bytes > SIZE_MAX - total_bytes || total_bytes + read_bytes > limits->value_bytes)
++					&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES)) {
++				break;
++			}
++			if (!php_suhosin_http_charge(&budget->decoded, read_bytes, limits->decoded_bytes)
++					&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES)) {
++				break;
++			}
++		}
+ 		char *new_out = safe_ferealloc(out, 1, total_bytes, read_bytes + 1, /* fallible */ true);
+ 		if (!new_out) {
+ 			break;
+@@ -686,7 +840,7 @@ static char *multipart_buffer_read_body(multipart_buffer *self, size_t *len)
+ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ {
+ 	char *boundary, *s = NULL, *boundary_end = NULL, *start_arr = NULL, *array_index = NULL;
+-	char *lbuf = NULL, *abuf = NULL;
++	char *lbuf = NULL, *abuf = NULL, *raw_name_holder = NULL;
+ 	zend_string *temp_filename = NULL;
+ 	int boundary_len = 0, cancel_upload = 0, is_arr_upload = 0;
+ 	size_t array_len = 0;
+@@ -694,6 +848,14 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 	int skip_upload = 0, anonymous_index = 0;
+ 	HashTable *uploaded_files = NULL;
+ 	multipart_buffer *mbuff;
++	const zend_suhosin_http_limits *http_policy = php_suhosin_http_current();
++	php_suhosin_http_budget budget = {
++		.limits = php_suhosin_http_field_limits(ZEND_SUHOSIN_HTTP_POST),
++		.source = ZEND_SUHOSIN_HTTP_POST,
++	};
++	bool hardened = php_suhosin_http_post_enabled(http_policy);
++	const zend_suhosin_http_multipart *multipart = http_policy && http_policy->multipart.enabled ? &http_policy->multipart : NULL;
++	HashTable *previous_uploaded_files = hardened ? SG(rfc1867_uploaded_files) : NULL;
+ 	zval *array_ptr = (zval *) arg;
+ 	bool throw_exceptions = SG(request_parse_body_context).throw_exceptions;
+ 	int fd = -1;
+@@ -719,6 +881,12 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 		} \
+ 	} while (0)
+ 
++	if (hardened && ((php_rfc1867_encoding_translation() && internal_encoding)
++			|| zend_ini_bool_literal("session.upload_progress.enabled"))) {
++		php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_INTERNAL);
++		return;
++	}
++
+ 	if (php_rfc1867_encoding_translation() && internal_encoding) {
+ 		getword = php_rfc1867_getword;
+ 		getword_conf = php_rfc1867_getword_conf;
+@@ -735,7 +903,13 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 	}
+ 
+ 	if (body_parts_cnt < 0) {
+-		body_parts_cnt = max_input_vars + upload_cnt;
++		if (multipart && upload_cnt > 0 && max_input_vars > ZEND_LONG_MAX - upload_cnt) {
++			body_parts_cnt = ZEND_LONG_MAX;
++		} else if (multipart && upload_cnt < 0 && max_input_vars < ZEND_LONG_MIN - upload_cnt) {
++			body_parts_cnt = ZEND_LONG_MIN;
++		} else {
++			body_parts_cnt = max_input_vars + upload_cnt;
++		}
+ 	}
+ 	int body_parts_limit = body_parts_cnt;
+ 
+@@ -754,6 +928,9 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 	}
+ 
+ 	if (!boundary || !(boundary = strchr(boundary, '='))) {
++		if (multipart && multipart->reject_incomplete && multipart_reject(ZEND_SUHOSIN_HTTP_INCOMPLETE)) {
++			return;
++		}
+ 		EMIT_WARNING_OR_ERROR("Missing boundary in multipart/form-data POST data");
+ 		return;
+ 	}
+@@ -765,6 +942,9 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 		boundary++;
+ 		boundary_end = strchr(boundary, '"');
+ 		if (!boundary_end) {
++			if (multipart && multipart->reject_incomplete && multipart_reject(ZEND_SUHOSIN_HTTP_INCOMPLETE)) {
++				return;
++			}
+ 			EMIT_WARNING_OR_ERROR("Invalid boundary in multipart/form-data POST data");
+ 			return;
+ 		}
+@@ -779,6 +959,12 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 
+ 	/* Boundaries larger than FILLUNIT-strlen("\r\n--") characters lead to
+ 	 * erroneous parsing */
++	if (multipart && multipart->reject_incomplete
++			&& (boundary_len == 0 || boundary_len > FILLUNIT - strlen("\r\n--")
++				|| strpbrk(boundary, "\r\n"))
++			&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++		return;
++	}
+ 	if (boundary_len > FILLUNIT-strlen("\r\n--")) {
+ 		sapi_module.sapi_error(E_WARNING, "Boundary too large in multipart/form-data POST data");
+ 		return;
+@@ -786,6 +972,13 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 
+ 	/* Initialize the buffer */
+ 	mbuff = multipart_buffer_new(boundary, boundary_len);
++	if (multipart) {
++		mbuff->budget.limits = multipart;
++		mbuff->budget.parts_limit = MIN(multipart->parts, (uint64_t) MAX(body_parts_cnt, 0));
++		mbuff->budget.files_limit = MIN(multipart->files, (uint64_t) MAX(upload_cnt, 0));
++		mbuff->budget.file_limit = upload_max_filesize > 0
++			? MIN(multipart->file_bytes, (uint64_t) upload_max_filesize) : multipart->file_bytes;
++	}
+ 
+ 	/* Initialize $_FILES[] */
+ 	zend_hash_init(&PG(rfc1867_protected_variables), 8, NULL, NULL, 0);
+@@ -817,17 +1010,23 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 	{
+ 		char buff[FILLUNIT];
+ 		char *cd = NULL, *param = NULL, *filename = NULL, *tmp = NULL;
++		const char *raw_name = NULL;
+ 		size_t blen = 0, wlen = 0;
+ 		zend_off_t offset;
+ 
+ 		zend_llist_clean(&header);
++		if (raw_name_holder) {
++			efree(raw_name_holder);
++			raw_name_holder = NULL;
++		}
+ 
+ 		if (ZEND_HAS_OOM()) {
+ 			/* A previous body part has reached the soft memory limit: Stop here */
+ 			goto fileupload_done;
+ 		}
+ 
+-		if (!multipart_buffer_headers(mbuff, &header)) {
++		if (UNEXPECTED(php_suhosin_http_rejected()) || !multipart_buffer_headers(mbuff, &header)
++				|| UNEXPECTED(php_suhosin_http_rejected())) {
+ 			goto fileupload_done;
+ 		}
+ 
+@@ -835,7 +1034,7 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 			char *pair = NULL;
+ 			int end = 0;
+ 
+-			if (--body_parts_cnt < 0) {
++			if (body_parts_cnt == ZEND_LONG_MIN || --body_parts_cnt < 0) {
+ 				EMIT_WARNING_OR_ERROR("Multipart body parts limit exceeded %d. To increase the limit change max_multipart_body_parts in php.ini.", body_parts_limit);
+ 				goto fileupload_done;
+ 			}
+@@ -870,8 +1069,17 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 						if (param) {
+ 							efree(param);
+ 						}
+-						param = getword_conf(mbuff->input_encoding, pair);
+-						if (mbuff->input_encoding && internal_encoding) {
++						param = multipart ? getword_conf_limited(pair, multipart, false)
++							: getword_conf(mbuff->input_encoding, pair);
++						if (param && budget.limits && budget.limits->forbid_duplicate) {
++							if (raw_name_holder) {
++								efree(raw_name_holder);
++							}
++							raw_name_holder = word;
++							raw_name = pair;
++							word = NULL;
++						}
++						if (param && mbuff->input_encoding && internal_encoding) {
+ 							unsigned char *new_param;
+ 							size_t new_param_len;
+ 							if ((size_t)-1 != zend_multibyte_encoding_converter(&new_param, &new_param_len, (unsigned char *)param, strlen(param), internal_encoding, mbuff->input_encoding)) {
+@@ -883,8 +1091,9 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 						if (filename) {
+ 							efree(filename);
+ 						}
+-						filename = getword_conf(mbuff->input_encoding, pair);
+-						if (mbuff->input_encoding && internal_encoding) {
++						filename = multipart ? getword_conf_limited(pair, multipart, true)
++							: getword_conf(mbuff->input_encoding, pair);
++						if (filename && mbuff->input_encoding && internal_encoding) {
+ 							unsigned char *new_filename;
+ 							size_t new_filename_len;
+ 							if ((size_t)-1 != zend_multibyte_encoding_converter(&new_filename, &new_filename_len, (unsigned char *)filename, strlen(filename), internal_encoding, mbuff->input_encoding)) {
+@@ -894,8 +1103,10 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 						}
+ 					}
+ 
+-					if (ZEND_HAS_OOM()) {
+-						efree(word);
++					if (UNEXPECTED(php_suhosin_http_rejected()) || ZEND_HAS_OOM()) {
++						if (word) {
++							efree(word);
++						}
+ 						efree(key);
+ 						break;
+ 					}
+@@ -903,10 +1114,12 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 				if (key) {
+ 					efree(key);
+ 				}
+-				efree(word);
++				if (word) {
++					efree(word);
++				}
+ 			}
+ 
+-			if (ZEND_HAS_OOM()) {
++			if (UNEXPECTED(php_suhosin_http_rejected()) || ZEND_HAS_OOM()) {
+ 				if (filename) {
+ 					efree(filename);
+ 				}
+@@ -919,10 +1132,16 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 			/* Normal form variable, safe to read all data into memory */
+ 			if (!filename && param) {
+ 				size_t value_len;
+-				char *value = multipart_buffer_read_body(mbuff, &value_len);
++				if (budget.limits && (!php_suhosin_http_start_field(&budget, MAX(max_input_vars, (zend_long) 0))
++						|| !php_suhosin_http_field_bytes(&budget, strlen(param), 0))) {
++					efree(param);
++					goto fileupload_done;
++				}
++				char *value = multipart_buffer_read_body(mbuff, &value_len, &budget);
++				mbuff->budget.expect_boundary = multipart != NULL;
+ 				size_t new_val_len; /* Dummy variable */
+ 
+-				if (ZEND_HAS_OOM()) {
++				if (UNEXPECTED(php_suhosin_http_rejected()) || ZEND_HAS_OOM()) {
+ 					if (value) {
+ 						efree(value);
+ 					}
+@@ -973,7 +1192,15 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 						}
+ 						new_val_len = newlength;
+ 					}
+-					if (!safe_php_register_variable(param, value, new_val_len, array_ptr, 0)) {
++					if (budget.limits) {
++						if (!is_protected_variable(param)) {
++							php_suhosin_register_input(param, value, new_val_len, array_ptr, &budget,
++								raw_name, raw_name ? strlen(raw_name) : 0);
++						}
++					} else {
++						safe_php_register_variable(param, value, new_val_len, array_ptr, 0);
++					}
++					if (UNEXPECTED(php_suhosin_http_rejected()) || ZEND_HAS_OOM()) {
+ 						efree(param);
+ 						efree(value);
+ 						goto fileupload_done;
+@@ -1009,6 +1236,19 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 				continue;
+ 			}
+ 
++			if (multipart && filename) {
++				if (!php_suhosin_http_charge(&mbuff->budget.files, 1, mbuff->budget.files_limit)
++						&& multipart_reject(ZEND_SUHOSIN_HTTP_FILES)) {
++					if (param) {
++						efree(param);
++					}
++					efree(filename);
++					goto fileupload_done;
++				}
++				mbuff->budget.in_file = true;
++				mbuff->budget.file_bytes = 0;
++			}
++
+ 			/* If file_uploads=off, skip the file part */
+ 			if (!PG(file_uploads)) {
+ 				skip_upload = 1;
+@@ -1022,6 +1262,10 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 
+ 			/* Return with an error if the posted data is garbled */
+ 			if (!param && !filename) {
++				if (multipart && multipart->reject_incomplete
++						&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++					goto fileupload_done;
++				}
+ 				EMIT_WARNING_OR_ERROR("File Upload Mime headers garbled");
+ 				goto fileupload_done;
+ 			}
+@@ -1058,6 +1302,12 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 				}
+ 			}
+ 
++			if (skip_upload && multipart && multipart->reject_incomplete && PG(file_uploads) && upload_cnt > 0
++					&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++				efree(param);
++				efree(filename);
++				goto fileupload_done;
++			}
+ 			total_bytes = cancel_upload = 0;
+ 			temp_filename = NULL;
+ 			fd = -1;
+@@ -1100,6 +1350,11 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 			if (!cancel_upload) {
+ 				/* only bother to open temp file if we have data */
+ 				blen = multipart_buffer_read(mbuff, buff, sizeof(buff), &end);
++				if (UNEXPECTED(php_suhosin_http_rejected())) {
++					efree(param);
++					efree(filename);
++					goto fileupload_done;
++				}
+ #if DEBUG_FILE_UPLOAD
+ 				if (blen > 0) {
+ #else
+@@ -1178,6 +1433,18 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 				close(fd);
+ 			}
+ 
++			if (UNEXPECTED(php_suhosin_http_rejected())) {
++				if (temp_filename) {
++					VCWD_UNLINK(ZSTR_VAL(temp_filename));
++					zend_string_release(temp_filename);
++				}
++				efree(param);
++				efree(filename);
++				goto fileupload_done;
++			}
++
++			mbuff->budget.expect_boundary = multipart && !cancel_upload && end;
++
+ 			if (!cancel_upload && !end) {
+ #if DEBUG_FILE_UPLOAD
+ 				sapi_module.sapi_error(E_NOTICE, "Missing mime boundary at the end of the data for file %s", filename[0] != '\0' ? filename : "");
+@@ -1419,11 +1686,32 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ oom_with_param:
+ 			efree(param);
+ 			goto fileupload_done;
++		} else if (multipart && multipart->reject_incomplete
++				&& multipart_reject(ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART)) {
++			goto fileupload_done;
+ 		}
+ 	}
+ 
+ fileupload_done:
+-	if (post_max_size > 0 && SG(read_post_bytes) > post_max_size) {
++	if (multipart && multipart->reject_incomplete && !mbuff->budget.found_close
++			&& !php_suhosin_http_rejected() && !ZEND_HAS_OOM() && !EG(exception)) {
++		multipart_reject(ZEND_SUHOSIN_HTTP_INCOMPLETE);
++	}
++	if (hardened && php_suhosin_http_rejected()) {
++		destroy_uploaded_files_hash();
++		SG(rfc1867_uploaded_files) = previous_uploaded_files;
++	} else if (previous_uploaded_files) {
++		zval *entry;
++		ZEND_HASH_MAP_FOREACH_VAL(previous_uploaded_files, entry) {
++			zend_string *filename = Z_STR_P(entry);
++			if (zend_hash_add_ptr(uploaded_files, filename, filename)) {
++				zend_string_addref(filename);
++			}
++		} ZEND_HASH_FOREACH_END();
++		zend_hash_destroy(previous_uploaded_files);
++		FREE_HASHTABLE(previous_uploaded_files);
++	}
++	if (!php_suhosin_http_rejected() && post_max_size > 0 && SG(read_post_bytes) > post_max_size) {
+ 		sapi_module.sapi_error(E_WARNING, "Actual POST length does not match Content-Length, and exceeds " ZEND_LONG_FMT " bytes", post_max_size);
+ 	}
+ 	if (php_rfc1867_callback != NULL) {
+@@ -1433,6 +1721,10 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 		php_rfc1867_callback(MULTIPART_EVENT_END, &event_end, &event_extra_data);
+ 	}
+ 
++	php_suhosin_http_budget_release(&budget);
++	if (raw_name_holder) {
++		efree(raw_name_holder);
++	}
+ 	if (lbuf) efree(lbuf);
+ 	if (abuf) efree(abuf);
+ 	if (array_index) efree(array_index);
+diff --git a/sapi/fpm/fpm/fpm_main.c b/sapi/fpm/fpm/fpm_main.c
+index 655d66c..24b4522 100644
+--- a/sapi/fpm/fpm/fpm_main.c
++++ b/sapi/fpm/fpm/fpm_main.c
+@@ -27,6 +27,7 @@
+ #include "zend_stream.h"
+ 
+ #include "SAPI.h"
++#include "php_suhosin_http.h"
+ 
+ #include <stdio.h>
+ 
+@@ -1820,6 +1821,13 @@ int main(int argc, char *argv[])
+ 				return FPM_EXIT_SOFTWARE;
+ 			}
+ 
++			int http_status = php_suhosin_http_status();
++			if (UNEXPECTED(http_status)) {
++				SG(sapi_headers).http_response_code = http_status;
++				PUTS("Request input rejected.\n");
++				goto fastcgi_request_done;
++			}
++
+ 			/* check if request_method has been sent.
+ 			 * if not, it's certainly not an HTTP over fcgi request */
+ 			if (UNEXPECTED(!SG(request_info).request_method)) {

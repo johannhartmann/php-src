@@ -1,0 +1,502 @@
+diff --git i/Zend/zend_extensions.c w/Zend/zend_extensions.c
+index c7651f0..a8a9767 100644
+--- i/Zend/zend_extensions.c
++++ w/Zend/zend_extensions.c
+@@ -263,7 +263,9 @@ static zend_result zend_suhosin_register_http(const zend_suhosin_http_limits *li
+ 	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+ {
+ 	if (!suhosin_registration_open || suhosin_http.check || !limits || limits->size != sizeof(*limits)
+-			|| !hooks || hooks->size != sizeof(*hooks) || !hooks->check || !hooks->throw_rejection || !fingerprint) {
++			|| !hooks || (hooks->size != sizeof(*hooks) && (hooks->size != sizeof(zend_suhosin_http_measured_hooks)
++				|| ((const zend_suhosin_http_measured_hooks *) hooks)->reserved))
++			|| !hooks->check || !hooks->throw_rejection || !fingerprint) {
+ 		return FAILURE;
+ 	}
+ 	if (zend_add_system_entropy("suhosin-ng", "http-form-v3", fingerprint,
+@@ -280,6 +282,17 @@ const zend_suhosin_http_limits *zend_suhosin_http_policy(void)
+ 	return suhosin_http.check ? &suhosin_http_limits : NULL;
+ }
+ 
++bool zend_suhosin_http_check_measured(const zend_suhosin_http_context *context,
++	const zend_suhosin_measurement *measurement)
++{
++	if (measurement && suhosin_http.size == sizeof(zend_suhosin_http_measured_hooks)) {
++		zend_suhosin_http_measured_context measured = { *context, *measurement };
++		measured.base.size = sizeof(measured);
++		return suhosin_http.check(&measured.base);
++	}
++	return zend_suhosin_http_check(context);
++}
++
+ bool zend_suhosin_http_check(const zend_suhosin_http_context *context)
+ {
+ 	return suhosin_http.check(context);
+@@ -298,7 +311,9 @@ static zend_result zend_suhosin_register_data(const zend_suhosin_data_limits *li
+ 	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+ {
+ 	if (!suhosin_registration_open || suhosin_data.check || !limits || limits->size != sizeof(*limits)
+-			|| !hooks || hooks->size != sizeof(*hooks) || !hooks->check || !hooks->throw_rejection || !fingerprint) {
++			|| !hooks || (hooks->size != sizeof(*hooks) && (hooks->size != sizeof(zend_suhosin_data_measured_hooks)
++				|| ((const zend_suhosin_data_measured_hooks *) hooks)->reserved))
++			|| !hooks->check || !hooks->throw_rejection || !fingerprint) {
+ 		return FAILURE;
+ 	}
+ 	if (zend_add_system_entropy("suhosin-ng", "native-data-v4", fingerprint,
+@@ -315,6 +330,17 @@ const zend_suhosin_data_limits *zend_suhosin_data_policy(void)
+ 	return suhosin_data.check ? &suhosin_data_limits : NULL;
+ }
+ 
++bool zend_suhosin_data_check_measured(const zend_suhosin_data_context *context,
++	const zend_suhosin_measurement *measurement)
++{
++	if (measurement && suhosin_data.size == sizeof(zend_suhosin_data_measured_hooks)) {
++		zend_suhosin_data_measured_context measured = { *context, *measurement };
++		measured.base.size = sizeof(measured);
++		return suhosin_data.check(&measured.base);
++	}
++	return zend_suhosin_data_check(context);
++}
++
+ bool zend_suhosin_data_check(const zend_suhosin_data_context *context)
+ {
+ 	return suhosin_data.check(context);
+diff --git i/Zend/zend_suhosin.h w/Zend/zend_suhosin.h
+index 67ae34f..9572e64 100644
+--- i/Zend/zend_suhosin.h
++++ w/Zend/zend_suhosin.h
+@@ -21,8 +21,12 @@ ZEND_API bool zend_suhosin_code_active(void);
+ const zend_suhosin_http_limits *zend_suhosin_http_policy(void);
+ const zend_suhosin_data_limits *zend_suhosin_data_policy(void);
+ bool zend_suhosin_data_check(const zend_suhosin_data_context *context);
++bool zend_suhosin_data_check_measured(const zend_suhosin_data_context *context,
++	const zend_suhosin_measurement *measurement);
+ void zend_suhosin_data_throw(const zend_suhosin_data_context *context);
+ bool zend_suhosin_http_check(const zend_suhosin_http_context *context);
++bool zend_suhosin_http_check_measured(const zend_suhosin_http_context *context,
++	const zend_suhosin_measurement *measurement);
+ void zend_suhosin_http_throw(const zend_suhosin_http_context *context);
+ ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t flags,
+ 	const zend_string *filename, const zend_file_handle *file);
+diff --git i/Zend/zend_suhosin_abi.h w/Zend/zend_suhosin_abi.h
+index c1891db..ddc3278 100644
+--- i/Zend/zend_suhosin_abi.h
++++ w/Zend/zend_suhosin_abi.h
+@@ -175,6 +175,24 @@ typedef struct {
+ 		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+ } zend_suhosin_http_api;
+ 
++/* A check hook registered with the extended size may receive this prefix
++ * extension when a native check has measured a numeric limit violation. */
++typedef struct {
++	uint64_t limit;
++	uint64_t observed;
++} zend_suhosin_measurement;
++
++typedef struct {
++	zend_suhosin_http_context base;
++	zend_suhosin_measurement measurement;
++} zend_suhosin_http_measured_context;
++
++typedef struct {
++	zend_suhosin_http_hooks base;
++	/* Reserved zero. The enclosing size opts in to measured contexts. */
++	uintptr_t reserved;
++} zend_suhosin_http_measured_hooks;
++
+ typedef enum {
+ 	ZEND_SUHOSIN_DATA_PUBLIC,
+ 	ZEND_SUHOSIN_DATA_NATIVE,
+@@ -220,4 +238,14 @@ typedef struct {
+ 		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+ } zend_suhosin_data_api;
+ 
++typedef struct {
++	zend_suhosin_data_context base;
++	zend_suhosin_measurement measurement;
++} zend_suhosin_data_measured_context;
++
++typedef struct {
++	zend_suhosin_data_hooks base;
++	uintptr_t reserved;
++} zend_suhosin_data_measured_hooks;
++
+ #endif
+diff --git i/ext/standard/php_suhosin_data.h w/ext/standard/php_suhosin_data.h
+index 35e3a53..2859c19 100644
+--- i/ext/standard/php_suhosin_data.h
++++ w/ext/standard/php_suhosin_data.h
+@@ -31,6 +31,8 @@ PHPAPI bool php_suhosin_data_begin(php_suhosin_data_budget *budget, zend_suhosin
+ PHPAPI int php_suhosin_parse_data(zval *rval, const unsigned char **p, const unsigned char *max,
+ 	php_unserialize_data_t *var_hash, php_suhosin_data_budget *budget);
+ PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason);
++PHPAPI bool php_suhosin_data_exceeded_measured(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason,
++	uint64_t limit, uint64_t observed);
+ PHPAPI bool php_suhosin_data_check_bytes(php_suhosin_data_budget *budget, size_t length, size_t extra);
+ PHPAPI bool php_suhosin_serialize_data(smart_str *buf, zval *value, php_serialize_data_t *var_hash,
+ 	php_suhosin_data_budget *budget);
+@@ -39,7 +41,8 @@ PHPAPI void php_suhosin_data_finish(const php_suhosin_data_budget *budget);
+ 
+ static zend_always_inline bool php_suhosin_data_token(php_suhosin_data_budget *budget, uint64_t depth)
+ {
+-	if (depth > budget->limits->depth && php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_DEPTH)) {
++	if (depth > budget->limits->depth && php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_DEPTH,
++			budget->limits->depth, depth)) {
+ 		return false;
+ 	}
+ 	bool overflow = budget->elements == UINT64_MAX;
+@@ -47,7 +50,8 @@ static zend_always_inline bool php_suhosin_data_token(php_suhosin_data_budget *b
+ 		budget->elements++;
+ 	}
+ 	return (!overflow && budget->elements <= budget->limits->elements)
+-		|| !php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_ELEMENTS);
++		|| !php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_ELEMENTS,
++			budget->limits->elements, budget->elements);
+ }
+ 
+ /* Check the minimum work implied by a container before allocating the
+@@ -57,12 +61,14 @@ static zend_always_inline bool php_suhosin_data_members(php_suhosin_data_budget
+ 	if (!budget || !members) {
+ 		return true;
+ 	}
+-	if (depth >= budget->limits->depth && php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_DEPTH)) {
++	if (depth >= budget->limits->depth && php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_DEPTH,
++			budget->limits->depth, depth == UINT64_MAX ? UINT64_MAX : depth + 1)) {
+ 		return false;
+ 	}
+ 	uint64_t limit = budget->limits->elements;
+ 	return (budget->elements <= limit && members <= (limit - budget->elements) / 2)
+-		|| !php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_ELEMENTS);
++		|| !php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_ELEMENTS, limit,
++			members > (UINT64_MAX - budget->elements) / 2 ? UINT64_MAX : budget->elements + 2 * members);
+ }
+ 
+ #endif
+diff --git i/ext/standard/var.c w/ext/standard/var.c
+index 58f8972..764116c 100644
+--- i/ext/standard/var.c
++++ w/ext/standard/var.c
+@@ -841,7 +841,7 @@ static inline void php_var_serialize_string_bounded(smart_str *buf, char *str, s
+ 	if (budget && (UNEXPECTED(len > SIZE_MAX - l - 6)
+ 			|| !php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), len + l + 6))) {
+ 		if (len > SIZE_MAX - l - 6) {
+-			php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_BYTES);
++			php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, UINT64_MAX);
+ 		}
+ 		return;
+ 	}
+@@ -1336,7 +1336,7 @@ static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_
+ 						if (budget && (UNEXPECTED(serialized_length > SIZE_MAX - overhead)
+ 								|| !php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), overhead + serialized_length))) {
+ 							if (serialized_length > SIZE_MAX - overhead) {
+-								php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_BYTES);
++								php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, UINT64_MAX);
+ 							}
+ 							if (serialized_data) {
+ 								efree(serialized_data);
+diff --git i/ext/standard/var_unserializer.re w/ext/standard/var_unserializer.re
+index 5fd62a4..931fe4e 100644
+--- i/ext/standard/var_unserializer.re
++++ w/ext/standard/var_unserializer.re
+@@ -489,7 +489,8 @@ static inline size_t parse_uiv(const unsigned char *p)
+ #define DATA_PARAMETER UNSERIALIZE_PARAMETER, php_suhosin_data_budget *budget, uint64_t depth
+ #define DATA_PASSTHRU UNSERIALIZE_PASSTHRU, budget, depth
+ 
+-PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason)
++static bool php_suhosin_data_exceeded_impl(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason,
++	const zend_suhosin_measurement *measurement)
+ {
+ 	uint32_t mask = 1u << reason;
+ 	if (budget->denial.size) {
+@@ -498,7 +499,7 @@ PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suho
+ 	if (!(budget->reported & mask)) {
+ 		budget->reported |= mask;
+ 		const zend_suhosin_data_context context = { sizeof(context), budget->source, reason };
+-		if (zend_suhosin_data_check(&context)) {
++		if (zend_suhosin_data_check_measured(&context, measurement)) {
+ 			budget->denial = context;
+ 			return true;
+ 		}
+@@ -506,6 +507,18 @@ PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suho
+ 	return false;
+ }
+ 
++PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason)
++{
++	return php_suhosin_data_exceeded_impl(budget, reason, NULL);
++}
++
++PHPAPI bool php_suhosin_data_exceeded_measured(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason,
++	uint64_t limit, uint64_t observed)
++{
++	const zend_suhosin_measurement measurement = { limit, observed };
++	return php_suhosin_data_exceeded_impl(budget, reason, &measurement);
++}
++
+ PHPAPI bool php_suhosin_data_check_bytes(php_suhosin_data_budget *budget, size_t length, size_t extra)
+ {
+ 	if (!budget || !budget->limits) {
+@@ -516,7 +529,8 @@ PHPAPI bool php_suhosin_data_check_bytes(php_suhosin_data_budget *budget, size_t
+ 	}
+ 	uint64_t limit = budget->limits->bytes;
+ 	return (length <= limit && extra <= limit - length)
+-		|| !php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_BYTES);
++		|| !php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, limit,
++			extra > UINT64_MAX - length ? UINT64_MAX : (uint64_t) length + extra);
+ }
+ 
+ PHPAPI bool php_suhosin_data_begin(php_suhosin_data_budget *budget, zend_suhosin_data_source source, size_t bytes)
+@@ -1039,7 +1053,7 @@ PHPAPI int php_var_unserialize(UNSERIALIZE_PARAMETER)
+ 		return php_suhosin_parse_data(UNSERIALIZE_PASSTHRU, NULL);
+ 	}
+ 	if (*p <= max && (uint64_t) (max - *p) > budget->limits->bytes) {
+-		php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_BYTES);
++		php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, max - *p);
+ 	}
+ 	int result = php_suhosin_parse_data(UNSERIALIZE_PASSTHRU, budget);
+ 	if (!result) {
+diff --git i/main/SAPI.c w/main/SAPI.c
+index 7d1b134..0a6ff11 100644
+--- i/main/SAPI.c
++++ w/main/SAPI.c
+@@ -156,7 +156,8 @@ bool php_suhosin_http_rejected(void)
+ 	return http_state.explicit_parse ? http_state.explicit_error.size != 0 : http_state.initial_status != 0;
+ }
+ 
+-bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason)
++static bool php_suhosin_http_reject_impl(zend_suhosin_http_source source, zend_suhosin_http_reason reason,
++	const zend_suhosin_measurement *measurement)
+ {
+ 	if (php_suhosin_http_rejected()) {
+ 		return true;
+@@ -164,7 +165,7 @@ bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_
+ 	const zend_suhosin_http_context context = {
+ 		sizeof(context), source, reason, http_state.explicit_parse,
+ 	};
+-	if (!zend_suhosin_http_check(&context) && reason != ZEND_SUHOSIN_HTTP_INTERNAL) {
++	if (!zend_suhosin_http_check_measured(&context, measurement) && reason != ZEND_SUHOSIN_HTTP_INTERNAL) {
+ 		return false;
+ 	}
+ 	if (http_state.explicit_parse) {
+@@ -178,6 +179,18 @@ bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_
+ 	return true;
+ }
+ 
++bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason)
++{
++	return php_suhosin_http_reject_impl(source, reason, NULL);
++}
++
++bool php_suhosin_http_reject_measured(zend_suhosin_http_source source, zend_suhosin_http_reason reason,
++	uint64_t limit, uint64_t observed)
++{
++	const zend_suhosin_measurement measurement = { limit, observed };
++	return php_suhosin_http_reject_impl(source, reason, &measurement);
++}
++
+ void php_suhosin_http_finish_initial(void)
+ {
+ 	http_state.initial = false;
+@@ -218,15 +231,22 @@ static bool php_suhosin_http_body_size(uint64_t bytes)
+ 	if (native > 0) {
+ 		limit = MIN(limit, (uint64_t) native);
+ 	}
+-	return bytes <= limit || !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++	return bytes <= limit || !php_suhosin_http_reject_measured(ZEND_SUHOSIN_HTTP_POST,
++		ZEND_SUHOSIN_HTTP_RAW_BYTES, limit, bytes);
+ }
+ 
+ bool php_suhosin_http_record_body(size_t bytes)
+ {
+ 	if (UNEXPECTED(php_suhosin_http_current() && (SG(read_post_bytes) < 0
+ 			|| (uint64_t) bytes > INT64_MAX - (uint64_t) SG(read_post_bytes)))) {
++		int64_t received = SG(read_post_bytes);
+ 		SG(read_post_bytes) = INT64_MAX;
+-		return !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++		if (received < 0) {
++			return !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++		}
++		uint64_t observed = bytes > UINT64_MAX - (uint64_t) received ? UINT64_MAX : (uint64_t) received + bytes;
++		return !php_suhosin_http_reject_measured(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES,
++			INT64_MAX, observed);
+ 	}
+ 	SG(read_post_bytes) += bytes;
+ 	return php_suhosin_http_body_size(SG(read_post_bytes));
+@@ -235,8 +255,11 @@ bool php_suhosin_http_record_body(size_t bytes)
+ static void php_suhosin_http_raw_header(zend_suhosin_http_source source, const char *input)
+ {
+ 	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
+-	if (limits && input && strlen(input) > limits->raw_bytes[source]) {
+-		php_suhosin_http_reject(source, ZEND_SUHOSIN_HTTP_RAW_BYTES);
++	if (limits && input) {
++		size_t bytes = strlen(input);
++		if (bytes > limits->raw_bytes[source]) {
++			php_suhosin_http_reject_measured(source, ZEND_SUHOSIN_HTTP_RAW_BYTES, limits->raw_bytes[source], bytes);
++		}
+ 	}
+ }
+ 
+diff --git i/main/php_suhosin_http.h w/main/php_suhosin_http.h
+index f9ae3cc..2b71984 100644
+--- i/main/php_suhosin_http.h
++++ w/main/php_suhosin_http.h
+@@ -25,6 +25,8 @@ typedef struct {
+ } php_suhosin_http_budget;
+ 
+ bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason);
++bool php_suhosin_http_reject_measured(zend_suhosin_http_source source, zend_suhosin_http_reason reason,
++	uint64_t limit, uint64_t observed);
+ bool php_suhosin_http_rejected(void);
+ void php_suhosin_register_input(const char *name, const char *value, size_t length,
+ 	zval *array, php_suhosin_http_budget *budget, const char *raw, size_t raw_len);
+@@ -73,27 +75,32 @@ static zend_always_inline bool php_suhosin_http_start_field(php_suhosin_http_bud
+ 	/* A violation is reported once at the first relevant terminal check. */
+ 	uint64_t limit = MIN(native_limit, budget->limits->fields[budget->source].fields);
+ 	return php_suhosin_http_charge(&budget->fields, 1, limit)
+-		|| !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_FIELDS);
++		|| !php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_FIELDS,
++			limit, budget->fields);
+ }
+ 
+ static zend_always_inline bool php_suhosin_http_field_bytes(php_suhosin_http_budget *budget, size_t name, size_t value)
+ {
+ 	const zend_suhosin_http_fields *limits = &budget->limits->fields[budget->source];
+-	if (name > limits->name_bytes && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_NAME_BYTES)) {
++	if (name > limits->name_bytes && php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_NAME_BYTES,
++			limits->name_bytes, name)) {
+ 		return false;
+ 	}
+-	if (value > limits->value_bytes && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES)) {
++	if (value > limits->value_bytes && php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES,
++			limits->value_bytes, value)) {
+ 		return false;
+ 	}
+ 	bool name_ok = php_suhosin_http_charge(&budget->decoded, name, limits->decoded_bytes);
+ 	bool value_ok = php_suhosin_http_charge(&budget->decoded, value, limits->decoded_bytes);
+-	return (name_ok && value_ok) || !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES);
++	return (name_ok && value_ok) || !php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES,
++			limits->decoded_bytes, budget->decoded);
+ }
+ 
+ static zend_always_inline bool php_suhosin_http_depth(const php_suhosin_http_budget *budget, uint64_t depth)
+ {
+ 	return !budget || depth <= budget->limits->fields[budget->source].depth
+-		|| !php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH);
++		|| !php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_DEPTH,
++			budget->limits->fields[budget->source].depth, depth);
+ }
+ 
+ #endif
+diff --git i/main/php_variables.c w/main/php_variables.c
+index dd2edb1..8d2d999 100644
+--- i/main/php_variables.c
++++ w/main/php_variables.c
+@@ -241,7 +241,10 @@ static void php_register_variable_internal(const char *var_name, zval *val, zval
+ 			size_t new_idx_len = 0;
+ 
+ 			if (++nest_level > PG(max_input_nesting_level)) {
+-				if (budget && php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH)) {
++				if (budget && (PG(max_input_nesting_level) < 0
++						? php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH)
++						: php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_DEPTH,
++							PG(max_input_nesting_level), nest_level))) {
+ 					goto reject_variable;
+ 				}
+ 				HashTable *ht;
+diff --git i/main/rfc1867.c w/main/rfc1867.c
+index f7c4550..b9fdc9f 100644
+--- i/main/rfc1867.c
++++ w/main/rfc1867.c
+@@ -386,6 +386,11 @@ static void php_free_hdr_entry(mime_header_entry *h)
+ 	}
+ }
+ 
++static bool multipart_reject_measured(zend_suhosin_http_reason reason, uint64_t limit, uint64_t observed)
++{
++	return php_suhosin_http_reject_measured(ZEND_SUHOSIN_HTTP_POST, reason, limit, observed);
++}
++
+ static bool multipart_reject(zend_suhosin_http_reason reason)
+ {
+ 	return php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, reason);
+@@ -399,10 +404,12 @@ static bool multipart_file_payload(multipart_budget *budget, size_t bytes)
+ 	}
+ 	bool file_ok = php_suhosin_http_charge(&budget->file_bytes, bytes, budget->file_limit);
+ 	bool total_ok = php_suhosin_http_charge(&budget->total_file_bytes, bytes, limits->files_total_bytes);
+-	if (!file_ok && multipart_reject(ZEND_SUHOSIN_HTTP_FILE_BYTES)) {
++	if (!file_ok && multipart_reject_measured(ZEND_SUHOSIN_HTTP_FILE_BYTES,
++			budget->file_limit, budget->file_bytes)) {
+ 		return false;
+ 	}
+-	return total_ok || !multipart_reject(ZEND_SUHOSIN_HTTP_FILES_BYTES);
++	return total_ok || !multipart_reject_measured(ZEND_SUHOSIN_HTTP_FILES_BYTES,
++			limits->files_total_bytes, budget->total_file_bytes);
+ }
+ 
+ static bool multipart_closing_line(const char *line, size_t length, const char *boundary, size_t boundary_len)
+@@ -493,14 +500,17 @@ static int multipart_buffer_headers(multipart_buffer *self, zend_llist *header)
+ 	multipart_budget *budget = &self->budget;
+ 	uint64_t header_bytes = 0;
+ 	if (budget->limits && !php_suhosin_http_charge(&budget->parts, 1, budget->parts_limit)
+-			&& multipart_reject(ZEND_SUHOSIN_HTTP_PARTS)) {
++			&& multipart_reject_measured(ZEND_SUHOSIN_HTTP_PARTS,
++				budget->parts_limit, budget->parts)) {
+ 		return 0;
+ 	}
+ 
+ 	/* get lines of text, or CRLF_CRLF */
+ 	while ((line = get_line(self))) {
+ 		if (budget->limits && !php_suhosin_http_charge(&header_bytes, budget->line_bytes,
+-				budget->limits->header_bytes_per_part) && multipart_reject(ZEND_SUHOSIN_HTTP_HEADER_BYTES)) {
++				budget->limits->header_bytes_per_part)
++				&& multipart_reject_measured(ZEND_SUHOSIN_HTTP_HEADER_BYTES,
++					budget->limits->header_bytes_per_part, header_bytes)) {
+ 			goto failed;
+ 		}
+ 		if (budget->limits && budget->limits->reject_incomplete
+@@ -559,7 +569,8 @@ static int multipart_buffer_headers(multipart_buffer *self, zend_llist *header)
+ 	if (budget->limits && !line) {
+ 		if (!php_suhosin_http_rejected() && !php_suhosin_http_charge(&header_bytes, self->bytes_in_buffer,
+ 				budget->limits->header_bytes_per_part)) {
+-			multipart_reject(ZEND_SUHOSIN_HTTP_HEADER_BYTES);
++			multipart_reject_measured(ZEND_SUHOSIN_HTTP_HEADER_BYTES,
++				budget->limits->header_bytes_per_part, header_bytes);
+ 		}
+ 		if (budget->limits->reject_incomplete && !php_suhosin_http_rejected()) {
+ 			multipart_reject(ZEND_SUHOSIN_HTTP_INCOMPLETE);
+@@ -679,7 +690,8 @@ static char *getword_conf_limited(char *str, const zend_suhosin_http_multipart *
+ 		capacity = decode_conf(NULL, str, input_len, quote);
+ 		uint64_t limit = filename ? limits->filename_bytes : limits->field_name_bytes;
+ 		if (capacity > limit
+-				&& multipart_reject(filename ? ZEND_SUHOSIN_HTTP_FILENAME_BYTES : ZEND_SUHOSIN_HTTP_PART_NAME_BYTES)) {
++				&& multipart_reject_measured(filename ? ZEND_SUHOSIN_HTTP_FILENAME_BYTES : ZEND_SUHOSIN_HTTP_PART_NAME_BYTES,
++					limit, capacity)) {
+ 			return NULL;
+ 		}
+ 	}
+@@ -806,11 +818,14 @@ static char *multipart_buffer_read_body(multipart_buffer *self, size_t *len,
+ 		if (budget->limits) {
+ 			const zend_suhosin_http_fields *limits = &budget->limits->fields[budget->source];
+ 			if ((read_bytes > SIZE_MAX - total_bytes || total_bytes + read_bytes > limits->value_bytes)
+-					&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES)) {
++					&& php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_VALUE_BYTES,
++						limits->value_bytes, read_bytes > UINT64_MAX - total_bytes
++							? UINT64_MAX : (uint64_t) total_bytes + read_bytes)) {
+ 				break;
+ 			}
+ 			if (!php_suhosin_http_charge(&budget->decoded, read_bytes, limits->decoded_bytes)
+-					&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES)) {
++					&& php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_DECODED_BYTES,
++						limits->decoded_bytes, budget->decoded)) {
+ 				break;
+ 			}
+ 		}
+@@ -1238,7 +1253,8 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
+ 
+ 			if (multipart && filename) {
+ 				if (!php_suhosin_http_charge(&mbuff->budget.files, 1, mbuff->budget.files_limit)
+-						&& multipart_reject(ZEND_SUHOSIN_HTTP_FILES)) {
++						&& multipart_reject_measured(ZEND_SUHOSIN_HTTP_FILES,
++							mbuff->budget.files_limit, mbuff->budget.files)) {
+ 					if (param) {
+ 						efree(param);
+ 					}

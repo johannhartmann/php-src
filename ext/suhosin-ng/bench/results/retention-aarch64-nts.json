@@ -1,0 +1,148 @@
+{
+  "client_cpu": 19,
+  "fixture_sha256": "57ed5fb4a6bbea6779f137092197407e916117cb9d1c09dd358049435f9f5892",
+  "fpm_sha256": "e959558f56ad68282cb5b4db440d373f04f8e6c1efeb5d448879c8f764a22c43",
+  "module_sha256": "b4d3d8d463db615a1b03d423b3805d6e2d93f73a3085fb44a472bcbc9f2d3646",
+  "requests_per_round": [
+    "urlencoded",
+    "multipart"
+  ],
+  "schema_version": 1,
+  "snapshots": {
+    "baseline": [
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 505992,
+        "rounds": 0,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 516,
+          "Pss_KiB": 4612,
+          "Rss_KiB": 11884,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 100,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 596,
+          "Pss_KiB": 4690,
+          "Rss_KiB": 12028,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 1000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 596,
+          "Pss_KiB": 4690,
+          "Rss_KiB": 12028,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 3000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 596,
+          "Pss_KiB": 4688,
+          "Rss_KiB": 12028,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 6000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 596,
+          "Pss_KiB": 4690,
+          "Rss_KiB": 12028,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      }
+    ],
+    "web": [
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 505800,
+        "rounds": 0,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 836,
+          "Pss_KiB": 5346,
+          "Rss_KiB": 13216,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 100,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 912,
+          "Pss_KiB": 5422,
+          "Rss_KiB": 13360,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 1000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 912,
+          "Pss_KiB": 5422,
+          "Rss_KiB": 13360,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 3000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 912,
+          "Pss_KiB": 5420,
+          "Rss_KiB": 13360,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      },
+      {
+        "request_arena_peak_B": 2097152,
+        "request_peak_B": 426560,
+        "rounds": 6000,
+        "worker": {
+          "Private_Clean_KiB": 0,
+          "Private_Dirty_KiB": 912,
+          "Pss_KiB": 5422,
+          "Rss_KiB": 13360,
+          "SwapPss_KiB": 0,
+          "threads": 1
+        }
+      }
+    ]
+  },
+  "worker_cpu": 17
+}

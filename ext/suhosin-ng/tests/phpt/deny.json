@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "profile": "extension",
+  "code": {"dynamic_strings": "deny"},
+  "events": {"max_per_request": 5}
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "profile": "engine",
+  "code": {"dynamic_strings": "deny"},
+  "process": {"default": "deny", "allow": []},
+  "runtime_loading": {"dl": "deny", "user_stream_wrappers": "deny"},
+  "http_input": {"query_raw_bytes": 16384},
+  "unserialize": {
+    "public_call": "deny",
+    "native_parser": {"object_values": "deny", "input_bytes": 1048576, "depth": 32, "elements": 10000}
+  },
+  "session": {
+    "save_handlers": ["files"],
+    "serializers": ["php_serialize"],
+    "strict_ids": true,
+    "cookie_secure": true,
+    "cookie_httponly": true,
+    "cookie_samesite": "Lax",
+    "upload_progress": false
+  },
+  "ini": {"fixed": {"allow_url_include": "0", "session.use_only_cookies": "1"}},
+  "events": {"max_per_request": 32}
+}

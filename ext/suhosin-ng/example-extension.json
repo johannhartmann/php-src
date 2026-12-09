@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "profile": "extension",
+  "code": {"dynamic_strings": "deny"},
+  "process": {"default": "deny", "allow": []},
+  "runtime_loading": {"dl": "deny", "user_stream_wrappers": "deny"},
+  "unserialize": {"public_call": "deny"},
+  "ini": {"fixed": {"allow_url_include": "0"}},
+  "events": {"max_per_request": 32}
+}
