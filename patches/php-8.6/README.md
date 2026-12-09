@@ -5,7 +5,7 @@ separate from the 8.7/TPDE development tree. The release tarball
 `php-8.6.0.tar.xz` used for verification has SHA-256
 `5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087`.
 
-On the `PHP-8.6-suhosin-ng` branch these patches are already applied to the
+On the `suhosin-ng` branch these patches are already applied to the
 `php-8.6.0` tag. The original patch files remain here for applying to a fresh
 upstream release tree, including the package and sanitizer build recipes.
 For a direct branch build, see the [extension build instructions](../../ext/suhosin-ng/README.md#build-and-load).

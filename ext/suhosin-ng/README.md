@@ -12,7 +12,7 @@ Unknown or unsupported policy settings abort startup.
 
 ## Build and load
 
-On the `PHP-8.6-suhosin-ng` branch the Core patches are already applied.
+On the `suhosin-ng` branch the Core patches are already applied.
 From the root of a fresh checkout, build PHP and the shared Zend extension
 together.
 
