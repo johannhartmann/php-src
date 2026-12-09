@@ -54,7 +54,7 @@ try {
     $ini = ['suhosin-ng.policy_file' => $policy];
     if (getenv('SUHOSIN_NG_TEST_PATCHED') !== '1') {
         [$exit, $stdout, $stderr] = suhosinChild([$fixture], $ini);
-        var_dump($exit !== 0 && $stdout === '' && str_contains($stderr, 'engine profile requires the PHP 8.6.0 P1 and P2 APIs'));
+        var_dump($exit !== 0 && $stdout === '' && str_contains($stderr, 'engine profile requires the P1 and P2 APIs'));
         var_dump(true, true, true);
     } else {
         [$exit, $stdout, $stderr] = suhosinChild([$fixture], $ini + ['opcache.enable_cli' => '1']);

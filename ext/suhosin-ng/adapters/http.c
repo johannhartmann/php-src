@@ -166,6 +166,29 @@ static zend_result suhosin_ng_multipart_event(unsigned int event, void *data, vo
 	return original_multipart ? original_multipart(event, data, extra) : SUCCESS;
 }
 
+static void suhosin_ng_finish_uploads(HashTable *previous, bool discard)
+{
+	HashTable *uploads = SG(rfc1867_uploaded_files);
+	if (discard) {
+		if (uploads) {
+			destroy_uploaded_files_hash();
+		}
+	} else if (!previous) {
+		return;
+	} else if (uploads) {
+		zval *entry;
+		ZEND_HASH_MAP_FOREACH_VAL(uploads, entry) {
+			zend_string *filename = Z_STR_P(entry);
+			if (zend_hash_add_ptr(previous, filename, filename)) {
+				zend_string_addref(filename);
+			}
+		} ZEND_HASH_FOREACH_END();
+		zend_hash_destroy(uploads);
+		FREE_HASHTABLE(uploads);
+	}
+	SG(rfc1867_uploaded_files) = previous;
+}
+
 static ZEND_NAMED_FUNCTION(suhosin_ng_request_parse_body)
 {
 	suhosin_ng_request *request = suhosin_ng_active_request();
@@ -174,25 +197,24 @@ static ZEND_NAMED_FUNCTION(suhosin_ng_request_parse_body)
 	HashTable *previous_uploads = SG(rfc1867_uploaded_files);
 	request->explicit_form = (suhosin_ng_form_attempt) { 0 };
 	request->explicit_form_active = true;
+	/* PHP can keep the earlier upload table across parses. A denied attempt
+	 * must not remove earlier files or retain newly created ones. */
+	SG(rfc1867_uploaded_files) = NULL;
 
 	zend_try {
 		original_parse(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 	} zend_catch {
 		request->explicit_form = previous;
 		request->explicit_form_active = was_explicit;
+		suhosin_ng_finish_uploads(previous_uploads, true);
 		zend_bailout();
 	} zend_end_try();
 
 	zend_suhosin_http_context denial = request->explicit_form.denial;
 	request->explicit_form = previous;
 	request->explicit_form_active = was_explicit;
+	suhosin_ng_finish_uploads(previous_uploads, denial.size != 0);
 	if (denial.size) {
-		if (SG(rfc1867_uploaded_files) != previous_uploads) {
-			if (SG(rfc1867_uploaded_files)) {
-				destroy_uploaded_files_hash();
-			}
-			SG(rfc1867_uploaded_files) = previous_uploads;
-		}
 		zval_ptr_dtor(return_value);
 		ZVAL_UNDEF(return_value);
 		if (!EG(exception)) {

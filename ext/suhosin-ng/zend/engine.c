@@ -293,7 +293,7 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	}
 	uint32_t required = ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS | ZEND_SUHOSIN_CAP_CODE_ADMISSION;
 	if (!code_api || (core_api->capabilities & required) != required || !core_api->register_calls || !code_api->register_code) {
-		return "engine profile requires the PHP 8.6.0 P1 and P2 APIs";
+		return "engine profile requires the P1 and P2 APIs";
 	}
 	unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE];
 	ZEND_ASSERT(sizeof(policy->fingerprint) == sizeof(fingerprint) * 2 + 1);
@@ -311,7 +311,7 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	p2_registered = true;
 	if (policy->http.size) {
 		if (!http_api || !http_api->register_http) {
-			return "http_input requires the PHP 8.6.0 P3 form API";
+			return "http_input requires the P3 form API";
 		}
 		if (sapi_module.treat_data != php_default_treat_data || sapi_module.input_filter != php_default_input_filter) {
 			return "http_input requires the default PHP field parser and input filter";
@@ -329,7 +329,7 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	}
 	if (policy->data.size) {
 		if (!data_api || !data_api->register_data) {
-			return "unserialize.native_parser requires the PHP 8.6.0 P4 data read and commit API";
+			return "unserialize.native_parser requires the P4 data read and commit API";
 		}
 		if (data_api->register_data(&policy->data, &measured_data.base, fingerprint) != SUCCESS
 				&& data_api->register_data(&policy->data, &data_hooks, fingerprint) != SUCCESS) {

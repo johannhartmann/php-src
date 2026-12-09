@@ -66,7 +66,12 @@ for tool in phpize php-config; do
 done
 extension="$work/extension"
 mkdir -- "$extension"
-cp -R -- "$root"/{config.m4,suhosin_ng.c,suhosin_ng.h,adapters,events,policy,zend} "$extension/"
+# An in-tree build can leave objects in these directories. Stage sources only.
+(
+    cd -- "$root"
+    shopt -s nullglob
+    cp --parents -- config.m4 suhosin_ng.c suhosin_ng.h {adapters,events,policy,zend}/*.{c,h} "$extension/"
+)
 cd -- "$extension"
 "$work/phpize"
 ./configure "--with-php-config=$work/php-config" --enable-suhosin-ng

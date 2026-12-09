@@ -1,10 +1,12 @@
 # suhosin-ng
 
-This development build targets PHP 8.6.0 on Linux. It covers dynamic string
-compilation, optional immutable local code roots and the operation adapters
-below. The development `engine` profile uses P1 call mediation and P2 code
-admission with the matching Core patches. P3 adds native HTTP form and
-multipart budgets. On stock PHP the extension offers a narrower SAPI
+The `suhosin-ng` branch targets upstream PHP 8.7.0-dev on Linux. The
+standalone extension and release recipes also support the pinned PHP 8.6.0
+release. suhosin-ng covers dynamic string compilation, optional immutable
+local code roots and the operation adapters below. The `engine` profile uses
+P1 call mediation and P2 code admission with the matching Core patches.
+P3 adds native HTTP form and multipart budgets. On stock PHP the extension
+offers a narrower SAPI
 field and upload-event adapter. P4 adds native deserialization and checks
 built-in session formats on reads and commits. Both profiles can pin
 effective Session configuration. Release qualification is not complete.
@@ -33,8 +35,8 @@ processes with test policies.
 ### Build against an existing PHP
 
 Use the `phpize` and `php-config` from the exact PHP build that will load the
-extension. Build in a separate copy of this directory so generated build files
-do not enter the PHP source tree.
+extension. Build from a clean source copy of this directory. Do not copy
+object files or other generated files from a previous in-tree build.
 
 ```sh
 /path/to/phpize
@@ -132,9 +134,11 @@ reports OPcache, JIT and preload state.
 
 ## Engine profile
 
-Apply the [versioned PHP 8.6.0 patches](../../patches/php-8.6/README.md) to
-use `"profile": "engine"`. The same extension binary still supports the
-`extension` profile on stock PHP for the matching PHP ABI and build variant.
+Use the already-patched branch to select `"profile": "engine"` on PHP
+8.7.0-dev. For a PHP 8.6.0 release build, use the
+[versioned PHP 8.6.0 patches](../../patches/php-8.6/README.md). On a stock
+build use the `extension` profile and a module built for that PHP ABI and
+build variant.
 Requesting `engine` without both P1 and P2 is a fatal startup error.
 
 Use `functions` to select exact function or declaring implementation names:

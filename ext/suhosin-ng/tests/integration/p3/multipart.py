@@ -103,6 +103,12 @@ def verify(fpm, extension):
         with worker(fpm, extension, root / "complete", {"multipart": {"incomplete": "reject"}}, False) as http:
             assert post(http, field(b"x") + CLOSE[:-2])["post"] == {"x": "x"}
             assert post(http, CLOSE)["post"] == []
+            headers, payload, events = http(query="again=1", body=upload(b"f", b"abc") + CLOSE,
+                                           content=CTYPE, method="POST")
+            repeated = json.loads(payload)
+            assert b"Status:" not in headers and repeated["original_upload"] == [True, True], repeated
+            assert repeated["repeat_failure"] == "incomplete_input", repeated
+            assert [event["reason"] for event in events] == ["incomplete_input"], events
             post(http, field(b"x"), "incomplete_input", 400)
             post(http, b"", "incomplete_input", 400)
             post(http, field(b"x"), "incomplete_input", 400, content="multipart/form-data")

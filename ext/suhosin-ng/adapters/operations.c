@@ -604,7 +604,7 @@ static const char *suhosin_ng_session_startup(const suhosin_ng_policy *policy)
 	session_dummy_validate = dlsym(RTLD_DEFAULT, "php_session_validate_sid");
 	if (!session_module || session_module->globals_size != sizeof(php_ps_globals)
 			|| !session_find_handler || !session_find_serializer || !session_dummy_validate) {
-		return "session requires the PHP 8.6.0 Session module";
+		return "session requires the matching PHP Session module";
 	}
 	const php_ps_globals *session = suhosin_ng_session_globals();
 	suhosin_ng_ini_key mismatch = suhosin_ng_session_effective_mismatch(policy, session, 0);
@@ -617,7 +617,7 @@ static const char *suhosin_ng_session_startup(const suhosin_ng_policy *policy)
 	}
 	return NULL;
 #else
-	return "session requires the PHP 8.6.0 Session module";
+	return "session requires the matching PHP Session module";
 #endif
 }
 

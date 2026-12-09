@@ -87,7 +87,7 @@ const char *suhosin_ng_policy_http(suhosin_ng_policy *policy, const zval *entry)
 
 	static const char *const raw_keys[] = { "query_raw_bytes", "cookie_raw_bytes", "body_raw_bytes" };
 	static const char *const field_keys[] = { "get", "cookie", "post" };
-	ZEND_STATIC_ASSERT(ZEND_SUHOSIN_HTTP_SOURCE_COUNT == 3, "update HTTP policy keys");
+	_Static_assert(ZEND_SUHOSIN_HTTP_SOURCE_COUNT == 3, "update HTTP policy keys");
 	zend_suhosin_http_limits *http = &policy->http;
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < ZEND_SUHOSIN_HTTP_SOURCE_COUNT; i++) {

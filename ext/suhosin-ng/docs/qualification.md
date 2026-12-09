@@ -2,6 +2,7 @@
 
 This record covers the Linux AArch64 package checks for PHP 8.6.0 and
 suhosin-ng 0.10.0-dev. It is not a declaration of full release readiness.
+The PHP master port is recorded separately below.
 
 | Packaged variant | Package startup and real FPM worker | Extension PHPT |
 | --- | --- | --- |
@@ -94,3 +95,24 @@ test confirmed that `seal` and `check` did not execute preload code and
 that `run` executed the master preload script once. These are execution
 checks under emulation, not evidence for performance or behavior on
 native x86-64 hardware.
+
+## PHP master port on AArch64
+
+The in-tree port targets PHP `8.7.0-dev` at upstream base `f549e5bbc6f`.
+On NTS the Engine passed all 18 extension PHPTs, both JIT modes, and the
+FPM checks for HTTP parsing, uploads, native data, sessions and cached
+code. The stock `extension` profile passed 16 PHPTs and skipped the two
+Engine-only tests. With no module loaded, the selected Core suites matched
+unmodified upstream at 1,489 passes, 61 skips and no failures.
+
+On ZTS the ASan/UBSan build passed 16 extension PHPTs and skipped two
+JIT-only tests. The two-seed FPM corpus passed with leak detection enabled
+(1,313 cases per seed). Normal startup and the isolated event and HTTP
+checks had no sanitizer reports. The full PHPT run had 31 LeakSanitizer
+reports with the same allocation stacks and total as the intentional fatal
+startup baseline. No UB diagnostics were reported.
+
+The PHP 8.6.0 patch files were not changed. The 8.6.0 Engine package was
+rebuilt from the configured 8.7.0-dev checkout and passed its package
+checks. A separately built 8.6.0 module passed 18 Engine and 16 stock PHPTs,
+with the two Engine-only tests skipped on stock PHP.

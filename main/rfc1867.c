@@ -997,8 +997,9 @@ SAPI_API SAPI_POST_HANDLER_FUNC(rfc1867_post_handler)
 	/* Initialize $_FILES[] */
 	zend_hash_init(&PG(rfc1867_protected_variables), 8, NULL, NULL, 0);
 
-	/* request_parse_body() may parse the body again, keep tracking earlier uploads */
-	if (!SG(rfc1867_uploaded_files)) {
+	/* Stock PHP keeps tracking earlier uploads. A policy check needs a
+	 * separate table so rejection discards only this attempt's files. */
+	if (hardened || !SG(rfc1867_uploaded_files)) {
 		ALLOC_HASHTABLE(SG(rfc1867_uploaded_files));
 		zend_hash_init(SG(rfc1867_uploaded_files), 8, NULL, free_filename, 0);
 	}
@@ -1721,7 +1722,7 @@ fileupload_done:
 		zval *entry;
 		ZEND_HASH_MAP_FOREACH_VAL(previous_uploaded_files, entry) {
 			zend_string *filename = Z_STR_P(entry);
-			if (zend_hash_add_ptr(uploaded_files, filename, filename)) {
+			if (zend_hash_add_ptr(SG(rfc1867_uploaded_files), filename, filename)) {
 				zend_string_addref(filename);
 			}
 		} ZEND_HASH_FOREACH_END();

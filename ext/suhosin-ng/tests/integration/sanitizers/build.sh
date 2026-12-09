@@ -46,8 +46,14 @@ make -j"$jobs"
 make -j"$jobs" install
 
 if [[ $profile == engine ]]; then
-    mkdir -- "$work/extension"
-    cp -R -- "$root"/{config.m4,suhosin_ng.c,suhosin_ng.h,adapters,events,policy,zend} "$work/extension/"
+    extension="$work/extension"
+    mkdir -- "$extension"
+    # Do not reuse objects left by an in-tree or unsanitized build.
+    (
+        cd -- "$root"
+        shopt -s nullglob
+        cp --parents -- config.m4 suhosin_ng.c suhosin_ng.h {adapters,events,policy,zend}/*.{c,h} "$extension/"
+    )
     cd -- "$work/extension"
     "$work/install/bin/phpize"
     export CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=object-size,function"

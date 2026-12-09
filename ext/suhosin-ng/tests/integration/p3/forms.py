@@ -35,6 +35,16 @@ $reply['cache_hits'] = function_exists('opcache_get_status')
     ? (opcache_get_status(false)['opcache_statistics']['hits'] ?? 0) : 0;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $_FILES) {
     $reply['files'] = array_map(static fn($v) => ['size' => $v['size'], 'error' => $v['error']], $_FILES);
+    if (isset($_GET['again'])) {
+        $original = reset($_FILES)['tmp_name'];
+        $before = is_uploaded_file($original);
+        try {
+            request_parse_body();
+        } catch (SuhosinNg\Violation $error) {
+            $reply['repeat_failure'] = $error->reason;
+        }
+        $reply['original_upload'] = [$before, is_uploaded_file($original)];
+    }
 }
 if ($_SERVER['REQUEST_METHOD'] === 'PUT') {
     $_POST['sentinel'] = 'kept';
@@ -204,6 +214,8 @@ def verify(fpm, extension, php_config, measurements=False):
             file = (b'--p3\r\nContent-Disposition: form-data; name="file"; filename="note.txt"\r\n'
                     b'Content-Type: text/plain\r\n\r\nsome test data\r\n')
             explicit_rejection(http(body=file + over_multipart, content=content, method="PUT"), "value_bytes_exceeded")
+            repeated = allowed(http(query="again=1", body=file + b"--p3--\r\n", content=content, method="POST"))
+            assert repeated["original_upload"] == [True, True], repeated
             assert allowed(http(query="a=1"))["worker"] == initial["worker"]
         print("P3 form budgets: raw/decoded limits, shape, post fields, both explicit formats and upload cleanup")
 

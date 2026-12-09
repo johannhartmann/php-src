@@ -1,13 +1,13 @@
 # suhosin-ng Core patches for PHP 8.6
 
-The current patch series targets the official PHP **8.6.0** release source. It is
-separate from the 8.7/TPDE development tree. The release tarball
-`php-8.6.0.tar.xz` used for verification has SHA-256
+This patch series targets the official PHP **8.6.0** release source. The
+release tarball `php-8.6.0.tar.xz` used for verification has SHA-256
 `5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087`.
 
-On the `suhosin-ng` branch these patches are already applied to the
-`php-8.6.0` tag. The original patch files remain here for applying to a fresh
-upstream release tree, including the package and sanitizer build recipes.
+The `suhosin-ng` branch has the corresponding Core changes ported to upstream
+PHP 8.7.0-dev. Do not apply these patches to that branch. The original patch
+files remain here for applying to a fresh PHP 8.6.0 tree, including the package
+and sanitizer build recipes.
 For a direct branch build, see the [extension build instructions](../../ext/suhosin-ng/README.md#build-and-load).
 
 | Patch | Scope |

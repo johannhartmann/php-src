@@ -21,8 +21,8 @@
 
 #define ZEND_EXT_API __attribute__((visibility("default")))
 
-#if PHP_VERSION_ID != 80600
-# error "This build of suhosin-ng targets PHP 8.6.0"
+#if PHP_VERSION_ID != 80600 && PHP_VERSION_ID != 80700
+# error "This build of suhosin-ng targets PHP 8.6.0 and the PHP 8.7.0 development branch"
 #endif
 
 ZEND_BEGIN_MODULE_GLOBALS(suhosin_ng)

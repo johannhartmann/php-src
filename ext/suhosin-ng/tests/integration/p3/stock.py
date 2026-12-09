@@ -56,6 +56,9 @@ def verify(fpm, extension):
                                "multipart_filename_bytes_exceeded", rule="http_input.multipart")
             assert allowed(http(body=upload(b"x", b"xyz") + CLOSE, content=CTYPE,
                                 method="POST"))["files"] == {"x": {"size": 3, "error": 0}}
+            repeated = allowed(http(query="again=1", body=upload(b"x", b"xyz") + CLOSE,
+                                    content=CTYPE, method="POST"))
+            assert repeated["original_upload"] == [True, True], repeated
             assert allowed(http())["worker"] == initial["worker"]
         print("Stock HTTP adapters: field and upload denials, explicit cleanup, warm OPcache and prepend blocked")
 
