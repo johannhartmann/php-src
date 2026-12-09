@@ -24,6 +24,7 @@
 #include "zend_API.h"
 #include "zend_closures.h"
 #include "zend_extensions.h"
+#include "zend_suhosin.h"
 #include "zend_modules.h"
 #include "zend_shared_alloc.h"
 #include "zend_accelerator_blacklist.h"
@@ -1014,6 +1015,9 @@ ZEND_FUNCTION(opcache_compile_file)
 		RETURN_FALSE;
 	}
 
+	if (!zend_suhosin_code_request(script_name, NULL, ZEND_SUHOSIN_CODE_PRECOMPILE)) {
+		RETURN_THROWS();
+	}
 	zend_stream_init_filename_ex(&handle, script_name);
 
 	orig_execute_data = EG(current_execute_data);

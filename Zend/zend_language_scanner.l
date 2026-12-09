@@ -37,6 +37,7 @@
 #include "zend_alloc.h"
 #include <zend_language_parser.h>
 #include "zend_compile.h"
+#include "zend_suhosin.h"
 #include "zend_language_scanner.h"
 #include "zend_highlight.h"
 #include "zend_constants.h"
@@ -651,13 +652,27 @@ static zend_op_array *zend_compile(zend_function_type type)
 	return op_array;
 }
 
+static zend_result open_file_for_compilation(zend_file_handle *file)
+{
+	if (UNEXPECTED(zend_suhosin_code_active())) {
+		if (file->type == ZEND_HANDLE_FILENAME && zend_stream_open(file) == FAILURE) {
+			return FAILURE;
+		}
+		const zend_string *filename = file->opened_path ? file->opened_path : file->filename;
+		if (!zend_suhosin_code_check(ZEND_SUHOSIN_FILE_OPENED, 0, filename, file)) {
+			return FAILURE;
+		}
+	}
+	return open_file_for_scanning(file);
+}
+
 ZEND_API zend_op_array *compile_file(zend_file_handle *file_handle, int type)
 {
 	zend_lex_state original_lex_state;
 	zend_op_array *op_array = NULL;
 	zend_save_lexical_state(&original_lex_state);
 
-	if (open_file_for_scanning(file_handle)==FAILURE) {
+	if (open_file_for_compilation(file_handle) == FAILURE) {
 		if (!EG(exception)) {
 			if (type==ZEND_REQUIRE) {
 				zend_message_dispatcher(ZMSG_FAILED_REQUIRE_FOPEN, ZSTR_VAL(file_handle->filename));
@@ -672,6 +687,9 @@ ZEND_API zend_op_array *compile_file(zend_file_handle *file_handle, int type)
 		}
 
 		op_array = zend_compile(ZEND_USER_FUNCTION);
+		if (op_array && UNEXPECTED(zend_suhosin_code_active())) {
+			op_array->fn_flags2 |= ZEND_ACC2_SUHOSIN_FILE;
+		}
 
 		if (!orig_record_errors) {
 			zend_emit_recorded_errors();
@@ -744,7 +762,7 @@ zend_op_array *compile_filename(int type, zend_string *filename)
 
 	zend_stream_init_filename_ex(&file_handle, filename);
 
-	retval = zend_compile_file(&file_handle, type);
+	retval = zend_suhosin_compile_file(&file_handle, type);
 	if (retval && file_handle.handle.stream.handle) {
 		if (!file_handle.opened_path) {
 			file_handle.opened_path = opened_path = zend_string_copy(filename);
@@ -833,6 +851,10 @@ zend_op_array *compile_string(zend_string *source_string, const char *filename, 
 	zval tmp;
 	zend_string *filename_str;
 
+	if (UNEXPECTED(zend_suhosin_code_active())
+			&& !zend_suhosin_code_check(ZEND_SUHOSIN_STRING_REQUEST, 0, NULL, NULL)) {
+		return NULL;
+	}
 	if (ZSTR_LEN(source_string) == 0) {
 		return NULL;
 	}
@@ -856,7 +878,10 @@ zend_op_array *compile_string(zend_string *source_string, const char *filename, 
 			break;
 	}
 
-	op_array = zend_compile(ZEND_EVAL_CODE);
+	if (EXPECTED(!zend_suhosin_code_active())
+			|| zend_suhosin_code_check(ZEND_SUHOSIN_STRING_COMPILE, 0, NULL, NULL)) {
+		op_array = zend_compile(ZEND_EVAL_CODE);
+	}
 
 	zend_restore_lexical_state(&original_lex_state);
 	zval_ptr_dtor(&tmp);

@@ -21,6 +21,7 @@
 #include "php.h"
 #include "php_string.h"
 #include "php_var.h"
+#include "php_suhosin_data.h"
 #include "zend_lazy_objects.h"
 #include "zend_smart_str.h"
 #include "basic_functions.h"
@@ -763,7 +764,8 @@ PHP_FUNCTION(var_export)
 }
 /* }}} */
 
-static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_data_t var_hash, bool in_rcn_array, bool is_root);
+static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_data_t var_hash,
+	bool in_rcn_array, bool is_root, php_suhosin_data_budget *budget, uint64_t depth);
 
 /**
  * @param bool in_rcn_array Whether the element appears in a potentially nested array with RC > 1.
@@ -835,11 +837,19 @@ static inline void php_var_serialize_long(smart_str *buf, zend_long val) /* {{{ 
 }
 /* }}} */
 
-static inline void php_var_serialize_string(smart_str *buf, char *str, size_t len) /* {{{ */
+static inline void php_var_serialize_string_bounded(smart_str *buf, char *str, size_t len,
+	php_suhosin_data_budget *budget) /* {{{ */
 {
 	char b[32];
 	char *s = zend_print_long_to_buf(b + sizeof(b) - 1, len);
 	size_t l = b + sizeof(b) - 1 - s;
+	if (budget && (UNEXPECTED(len > SIZE_MAX - l - 6)
+			|| !php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), len + l + 6))) {
+		if (len > SIZE_MAX - l - 6) {
+			php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, UINT64_MAX);
+		}
+		return;
+	}
 	char *res = smart_str_extend(buf, 2 + l + 2 + len + 2);
 	res = zend_mempcpy(res, "s:", 2);
 	res = zend_mempcpy(res, s, l);
@@ -848,6 +858,26 @@ static inline void php_var_serialize_string(smart_str *buf, char *str, size_t le
 	memcpy(res, "\";", 2);
 }
 /* }}} */
+
+static bool php_suhosin_write_token(smart_str *buf, php_suhosin_data_budget *budget, uint64_t depth)
+{
+	return !budget || (php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), 0)
+		&& php_suhosin_data_token(budget, depth));
+}
+
+static bool php_var_serialize_key(smart_str *buf, zend_string *key, zend_ulong index,
+	php_suhosin_data_budget *budget, uint64_t depth)
+{
+	if (!php_suhosin_write_token(buf, budget, depth)) {
+		return false;
+	}
+	if (!key) {
+		php_var_serialize_long(buf, index);
+	} else {
+		php_var_serialize_string_bounded(buf, ZSTR_VAL(key), ZSTR_LEN(key), budget);
+	}
+	return !budget || !budget->denial.size;
+}
 
 static inline bool php_var_serialize_class_name(smart_str *buf, zval *struc) /* {{{ */
 {
@@ -1068,8 +1098,13 @@ static int php_var_serialize_get_sleep_props(
 }
 /* }}} */
 
-static void php_var_serialize_nested_data(smart_str *buf, zval *struc, HashTable *ht, uint32_t count, bool incomplete_class, php_serialize_data_t var_hash, bool in_rcn_array) /* {{{ */
+static void php_var_serialize_nested_data(smart_str *buf, zval *struc, HashTable *ht, uint32_t count,
+	bool incomplete_class, php_serialize_data_t var_hash, bool in_rcn_array,
+	php_suhosin_data_budget *budget, uint64_t depth) /* {{{ */
 {
+	if (!php_suhosin_data_members(budget, depth, count)) {
+		return;
+	}
 	smart_str_append_unsigned(buf, count);
 	smart_str_appendl(buf, ":{", 2);
 	if (count > 0) {
@@ -1083,10 +1118,8 @@ static void php_var_serialize_nested_data(smart_str *buf, zval *struc, HashTable
 				continue;
 			}
 
-			if (!key) {
-				php_var_serialize_long(buf, index);
-			} else {
-				php_var_serialize_string(buf, ZSTR_VAL(key), ZSTR_LEN(key));
+			if (!php_var_serialize_key(buf, key, index, budget, depth + 1)) {
+				return;
 			}
 
 			if (Z_ISREF_P(data) && Z_REFCOUNT_P(data) == 1) {
@@ -1097,13 +1130,19 @@ static void php_var_serialize_nested_data(smart_str *buf, zval *struc, HashTable
 			 * since we already wrote the length of the array before */
 			if (Z_TYPE_P(data) == IS_ARRAY) {
 				if (UNEXPECTED(Z_TYPE_P(struc) == IS_ARRAY && Z_ARR_P(data) == Z_ARR_P(struc))) {
+					if (!php_suhosin_write_token(buf, budget, depth + 1)) {
+						return;
+					}
 					php_add_var_hash(var_hash, struc, in_rcn_array);
 					smart_str_appendl(buf, "N;", 2);
 				} else {
-					php_var_serialize_intern(buf, data, var_hash, in_rcn_array, false);
+					php_var_serialize_intern(buf, data, var_hash, in_rcn_array, false, budget, depth + 1);
 				}
 			} else {
-				php_var_serialize_intern(buf, data, var_hash, in_rcn_array, false);
+				php_var_serialize_intern(buf, data, var_hash, in_rcn_array, false, budget, depth + 1);
+			}
+			if (budget && budget->denial.size) {
+				return;
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
@@ -1111,7 +1150,8 @@ static void php_var_serialize_nested_data(smart_str *buf, zval *struc, HashTable
 }
 /* }}} */
 
-static void php_var_serialize_class(smart_str *buf, zval *struc, HashTable *ht, php_serialize_data_t var_hash) /* {{{ */
+static void php_var_serialize_class(smart_str *buf, zval *struc, HashTable *ht, php_serialize_data_t var_hash,
+	php_suhosin_data_budget *budget, uint64_t depth) /* {{{ */
 {
 	HashTable props;
 
@@ -1119,7 +1159,7 @@ static void php_var_serialize_class(smart_str *buf, zval *struc, HashTable *ht, 
 		php_var_serialize_class_name(buf, struc);
 		php_var_serialize_nested_data(
 			buf, struc, &props, zend_hash_num_elements(&props), /* incomplete_class */ false, var_hash,
-			GC_REFCOUNT(&props) > 1);
+			GC_REFCOUNT(&props) > 1, budget, depth);
 	}
 	zend_hash_destroy(&props);
 }
@@ -1136,7 +1176,8 @@ static zend_always_inline bool php_serialize_check_stack_limit(void)
 	return false;
 }
 
-static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_data_t var_hash, bool in_rcn_array, bool is_root) /* {{{ */
+static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_data_t var_hash,
+	bool in_rcn_array, bool is_root, php_suhosin_data_budget *budget, uint64_t depth) /* {{{ */
 {
 	zend_long var_already;
 	HashTable *myht;
@@ -1148,6 +1189,10 @@ static void php_var_serialize_intern(smart_str *buf, zval *struc, php_serialize_
 	}
 
 	if (UNEXPECTED(php_serialize_check_stack_limit())) {
+		return;
+	}
+
+	if (UNEXPECTED(!php_suhosin_write_token(buf, budget, depth))) {
 		return;
 	}
 
@@ -1200,10 +1245,14 @@ again:
 		}
 
 		case IS_STRING:
-			php_var_serialize_string(buf, Z_STRVAL_P(struc), Z_STRLEN_P(struc));
+			php_var_serialize_string_bounded(buf, Z_STRVAL_P(struc), Z_STRLEN_P(struc), budget);
 			return;
 
 		case IS_OBJECT: {
+				if (UNEXPECTED(budget && budget->limits->forbid_objects
+						&& php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_OBJECT))) {
+					return;
+				}
 				zend_class_entry *ce = Z_OBJCE_P(struc);
 				bool incomplete_class;
 				uint32_t count;
@@ -1250,20 +1299,27 @@ again:
 						return;
 					}
 
+					uint32_t members = zend_hash_num_elements(Z_ARRVAL(retval));
+					if (!php_suhosin_data_members(budget, depth, members)) {
+						zval_ptr_dtor(&obj);
+						zval_ptr_dtor(&retval);
+						return;
+					}
 					php_var_serialize_class_name(buf, &obj);
-					smart_str_append_unsigned(buf, zend_hash_num_elements(Z_ARRVAL(retval)));
+					smart_str_append_unsigned(buf, members);
 					smart_str_appendl(buf, ":{", 2);
 					ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL(retval), index, key, data) {
-						if (!key) {
-							php_var_serialize_long(buf, index);
-						} else {
-							php_var_serialize_string(buf, ZSTR_VAL(key), ZSTR_LEN(key));
+						if (!php_var_serialize_key(buf, key, index, budget, depth + 1)) {
+							break;
 						}
 
 						if (Z_ISREF_P(data) && Z_REFCOUNT_P(data) == 1) {
 							data = Z_REFVAL_P(data);
 						}
-						php_var_serialize_intern(buf, data, var_hash, Z_REFCOUNT(retval) > 1, false);
+						php_var_serialize_intern(buf, data, var_hash, Z_REFCOUNT(retval) > 1, false, budget, depth + 1);
+						if (budget && budget->denial.size) {
+							break;
+						}
 					} ZEND_HASH_FOREACH_END();
 					smart_str_appendc(buf, '}');
 
@@ -1283,7 +1339,18 @@ again:
 						size_t l1 = b1 + sizeof(b1) - 1 - s1;
 						char *s2 = zend_print_long_to_buf(b2 + sizeof(b2) - 1, serialized_length);
 						size_t l2 = b2 + sizeof(b2) - 1 - s2;
-						char *res = smart_str_extend(buf, 2 + l1 + 2 + ZSTR_LEN(Z_OBJCE_P(struc)->name) + 2 + l2 + 2 + serialized_length + 1);
+						size_t overhead = 9 + l1 + l2 + ZSTR_LEN(Z_OBJCE_P(struc)->name);
+						if (budget && (UNEXPECTED(serialized_length > SIZE_MAX - overhead)
+								|| !php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), overhead + serialized_length))) {
+							if (serialized_length > SIZE_MAX - overhead) {
+								php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, UINT64_MAX);
+							}
+							if (serialized_data) {
+								efree(serialized_data);
+							}
+							return;
+						}
+						char *res = smart_str_extend(buf, overhead + serialized_length);
 						res = zend_mempcpy(res, "C:", 2);
 						res = zend_mempcpy(res, s1, l1);
 						res = zend_mempcpy(res, ":\"", 2);
@@ -1326,7 +1393,7 @@ again:
 							return;
 						}
 
-						php_var_serialize_class(buf, &tmp, ht, var_hash);
+						php_var_serialize_class(buf, &tmp, ht, var_hash, budget, depth);
 						zend_array_release(ht);
 						OBJ_RELEASE(Z_OBJ(tmp));
 						return;
@@ -1359,6 +1426,9 @@ again:
 							continue;
 						}
 					}
+					if (!php_suhosin_data_members(budget, depth, count)) {
+						return;
+					}
 					if (count) {
 						smart_str_append_unsigned(buf, count);
 						smart_str_appendl(buf, ":{", 2);
@@ -1372,13 +1442,18 @@ again:
 								continue;
 							}
 
-							php_var_serialize_string(buf, ZSTR_VAL(prop_info->name), ZSTR_LEN(prop_info->name));
+							if (!php_var_serialize_key(buf, prop_info->name, 0, budget, depth + 1)) {
+								return;
+							}
 
 							if (Z_ISREF_P(prop) && Z_REFCOUNT_P(prop) == 1) {
 								prop = Z_REFVAL_P(prop);
 							}
 
-							php_var_serialize_intern(buf, prop, var_hash, false, false);
+							php_var_serialize_intern(buf, prop, var_hash, false, false, budget, depth + 1);
+							if (budget && budget->denial.size) {
+								return;
+							}
 						}
 						smart_str_appendc(buf, '}');
 					} else {
@@ -1393,7 +1468,7 @@ again:
 				if (count > 0 && incomplete_class) {
 					--count;
 				}
-				php_var_serialize_nested_data(buf, struc, myht, count, incomplete_class, var_hash, GC_REFCOUNT(myht) > 1);
+				php_var_serialize_nested_data(buf, struc, myht, count, incomplete_class, var_hash, GC_REFCOUNT(myht) > 1, budget, depth);
 				zend_release_properties(myht);
 				return;
 			}
@@ -1404,7 +1479,7 @@ again:
 			GC_TRY_ADDREF(myht);
 			php_var_serialize_nested_data(
 				buf, struc, myht, zend_array_count(myht), /* incomplete_class */ false, var_hash,
-				rcn);
+				rcn, budget, depth);
 			GC_TRY_DTOR_NO_REF(myht);
 			return;
 		}
@@ -1420,10 +1495,21 @@ again:
 
 PHPAPI void php_var_serialize(smart_str *buf, zval *struc, php_serialize_data_t *data) /* {{{ */
 {
-	php_var_serialize_intern(buf, struc, *data, false, true);
+	php_var_serialize_intern(buf, struc, *data, false, true, NULL, 0);
 	smart_str_0(buf);
 }
 /* }}} */
+
+PHPAPI bool php_suhosin_serialize_data(smart_str *buf, zval *value, php_serialize_data_t *data,
+	php_suhosin_data_budget *budget)
+{
+	php_var_serialize_intern(buf, value, *data, false, true, budget && budget->limits ? budget : NULL, 0);
+	if (!php_suhosin_data_check_bytes(budget, smart_str_get_len(buf), 0)) {
+		return false;
+	}
+	smart_str_0(buf);
+	return true;
+}
 
 PHPAPI php_serialize_data_t php_var_serialize_init(void) {
 	struct php_serialize_data *d;
@@ -1485,14 +1571,21 @@ PHP_FUNCTION(serialize)
 /* }}} */
 
 /* {{{ Takes a string representation of variable and recreates it, subject to the optional unserialize options HashTable */
-PHPAPI void php_unserialize_with_options(zval *return_value, const char *buf, const size_t buf_len, HashTable *options, const char* function_name)
+static void php_unserialize_policy_options(zval *return_value, const char *buf, const size_t buf_len,
+	HashTable *options, const char *function_name, zend_suhosin_data_source source)
 {
 	const unsigned char *p;
 	php_unserialize_data_t var_hash;
 	zval *retval;
 	HashTable *class_hash = NULL, *prev_class_hash;
 	zend_long prev_max_depth, prev_cur_depth;
+	php_suhosin_data_budget budget;
 
+	if (!php_suhosin_data_begin(&budget, source, buf_len)) {
+		RETVAL_FALSE;
+		php_suhosin_data_finish(&budget);
+		return;
+	}
 	p = (const unsigned char*) buf;
 	PHP_VAR_UNSERIALIZE_INIT(var_hash);
 
@@ -1563,8 +1656,8 @@ PHPAPI void php_unserialize_with_options(zval *return_value, const char *buf, co
 	} else {
 		retval = return_value;
 	}
-	if (!php_var_unserialize(retval, &p, p + buf_len, &var_hash)) {
-		if (!EG(exception)) {
+	if (!php_suhosin_parse_data(retval, &p, p + buf_len, &var_hash, &budget)) {
+		if (!budget.denial.size && !EG(exception)) {
 			php_error_docref(NULL, E_WARNING, "Error at offset " ZEND_LONG_FMT " of %zd bytes",
 				(zend_long)((char*)p - buf), buf_len);
 		}
@@ -1605,6 +1698,13 @@ cleanup:
 	if (Z_ISREF_P(return_value)) {
 		zend_unwrap_reference(return_value);
 	}
+	php_suhosin_data_finish(&budget);
+}
+
+PHPAPI void php_unserialize_with_options(zval *return_value, const char *buf, const size_t buf_len,
+	HashTable *options, const char *function_name)
+{
+	php_unserialize_policy_options(return_value, buf, buf_len, options, function_name, ZEND_SUHOSIN_DATA_NATIVE);
 }
 /* }}} */
 
@@ -1621,7 +1721,7 @@ PHP_FUNCTION(unserialize)
 		Z_PARAM_ARRAY_HT(options)
 	ZEND_PARSE_PARAMETERS_END();
 
-	php_unserialize_with_options(return_value, buf, buf_len, options, "unserialize");
+	php_unserialize_policy_options(return_value, buf, buf_len, options, "unserialize", ZEND_SUHOSIN_DATA_PUBLIC);
 }
 /* }}} */
 

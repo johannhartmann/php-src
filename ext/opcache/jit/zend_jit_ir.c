@@ -10329,6 +10329,19 @@ static int zend_jit_do_fcall(zend_jit_ctx *jit, const zend_op *opline, const zen
 		}
 	}
 
+	if (zend_suhosin_calls_active()) {
+		/* Read the actual callee, not a tracing prediction. Keep the same
+		 * pending call and normal exception cleanup at this point. */
+		ir_ref actual_func = func_ref ? func_ref : ir_LOAD_A(jit_CALL(rx, func));
+		ir_ref if_marked = ir_IF(ir_AND_U32(
+			ir_LOAD_U32(ir_ADD_OFFSET(actual_func, offsetof(zend_function, common.fn_flags2))),
+			ir_CONST_U32(ZEND_ACC2_SUHOSIN_CALL)));
+		ir_IF_TRUE_cold(if_marked);
+		ir_ref allowed = ir_CALL_2(IR_BOOL, ir_CONST_FC_FUNC(zend_jit_suhosin_enter_helper), rx, jit_FP(jit));
+		ir_GUARD(allowed, jit_STUB_ADDR(jit, jit_stub_exception_handler));
+		ir_MERGE_WITH_EMPTY_FALSE(if_marked);
+	}
+
 	if (!func
 	 && opline->opcode != ZEND_DO_UCALL
 	 && opline->opcode != ZEND_DO_ICALL) {

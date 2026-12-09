@@ -19,6 +19,7 @@
 #include "php_spl.h"
 #include "php_spl_arginfo.h"
 #include "zend_autoload.h"
+#include "zend_suhosin.h"
 #include "zend_exceptions.h"
 #include "zend_interfaces.h"
 #include "php.h"
@@ -271,7 +272,8 @@ static bool spl_autoload(zend_string *lc_name, const char *ext, size_t ext_len) 
 
 	bool ret = false;
 	zend_stream_init_filename_ex(&file_handle, class_file);
-	if (php_stream_open_for_zend_ex(&file_handle, USE_PATH|STREAM_OPEN_FOR_INCLUDE) == SUCCESS) {
+	if (zend_suhosin_code_request(class_file, &file_handle, 0)
+			&& php_stream_open_for_zend_ex(&file_handle, USE_PATH|STREAM_OPEN_FOR_INCLUDE) == SUCCESS) {
 		zend_string *opened_path;
 		if (!file_handle.opened_path) {
 			file_handle.opened_path = zend_string_copy(class_file);

@@ -21,6 +21,7 @@
 #include "php_gmp_int.h"
 #include "ext/standard/info.h"
 #include "ext/standard/php_var.h"
+#include "ext/standard/php_suhosin_data.h"
 #include "zend_smart_str_public.h"
 #include "zend_exceptions.h"
 
@@ -543,7 +544,9 @@ static int gmp_unserialize(zval *object, zend_class_entry *ce, const unsigned ch
 		|| Z_TYPE_P(zv) != IS_STRING
 		|| convert_zstr_to_gmp(gmpnum, Z_STR_P(zv), 10, 0) == FAILURE
 	) {
-		zend_throw_exception(NULL, "Could not unserialize number", 0);
+		if (!php_suhosin_native_data_denied(unserialize_data)) {
+			zend_throw_exception(NULL, "Could not unserialize number", 0);
+		}
 		goto exit;
 	}
 
@@ -551,7 +554,9 @@ static int gmp_unserialize(zval *object, zend_class_entry *ce, const unsigned ch
 	if (!php_var_unserialize(zv, &p, max, &unserialize_data)
 		|| Z_TYPE_P(zv) != IS_ARRAY
 	) {
-		zend_throw_exception(NULL, "Could not unserialize properties", 0);
+		if (!php_suhosin_native_data_denied(unserialize_data)) {
+			zend_throw_exception(NULL, "Could not unserialize properties", 0);
+		}
 		goto exit;
 	}
 

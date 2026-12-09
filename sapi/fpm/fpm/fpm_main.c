@@ -27,6 +27,7 @@
 #include "zend_stream.h"
 
 #include "SAPI.h"
+#include "php_suhosin_http.h"
 
 #include <stdio.h>
 
@@ -1826,6 +1827,13 @@ int main(int argc, char *argv[])
 				SG(server_context) = NULL;
 				php_module_shutdown();
 				return FPM_EXIT_SOFTWARE;
+			}
+
+			int http_status = php_suhosin_http_status();
+			if (UNEXPECTED(http_status)) {
+				SG(sapi_headers).http_response_code = http_status;
+				PUTS("Request input rejected.\n");
+				goto fastcgi_request_done;
 			}
 
 			/* check if request_method has been sent.

@@ -35,6 +35,7 @@
 #include "ext/standard/head.h"
 #include "ext/standard/php_standard.h"
 #include "zend_compile.h"
+#include "zend_suhosin.h"
 #include "php_network.h"
 #include "zend_smart_str.h"
 
@@ -468,7 +469,9 @@ try_again:
 	}
 
 
-	if (filename) {
+	bool denied = filename && !zend_suhosin_code_request(filename, NULL,
+		ZEND_SUHOSIN_CODE_PRIMARY | ZEND_SUHOSIN_CODE_SAPI_OPEN);
+	if (filename && !denied) {
 		resolved_path = zend_resolve_path(filename);
 	}
 
@@ -483,6 +486,9 @@ try_again:
 		if (SG(request_info).path_translated) {
 			efree(SG(request_info).path_translated);
 			SG(request_info).path_translated = NULL;
+		}
+		if (denied) {
+			errno = EACCES;
 		}
 		return FAILURE;
 	}

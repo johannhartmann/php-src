@@ -21,6 +21,8 @@
 #include "php.h"
 #include "SAPI.h"
 #include "php_variables.h"
+#include "php_suhosin_http.h"
+#include "php_streams.h"
 #include "php_ini.h"
 #ifdef ZTS
 #include "TSRM.h"
@@ -129,10 +131,143 @@ PHP_FUNCTION(header_register_callback)
 }
 /* }}} */
 
+typedef struct {
+	bool initial;
+	bool explicit_parse;
+	int initial_status;
+	zend_suhosin_http_context explicit_error;
+} php_suhosin_http_state;
+
+ZEND_TLS php_suhosin_http_state http_state;
+
+const zend_suhosin_http_limits *php_suhosin_http_current(void)
+{
+	return (http_state.initial || http_state.explicit_parse) ? zend_suhosin_http_policy() : NULL;
+}
+
+int php_suhosin_http_status(void)
+{
+	return http_state.initial_status;
+}
+
+bool php_suhosin_http_rejected(void)
+{
+	return http_state.explicit_parse ? http_state.explicit_error.size != 0 : http_state.initial_status != 0;
+}
+
+static bool php_suhosin_http_reject_impl(zend_suhosin_http_source source, zend_suhosin_http_reason reason,
+	const zend_suhosin_measurement *measurement)
+{
+	if (php_suhosin_http_rejected()) {
+		return true;
+	}
+	const zend_suhosin_http_context context = {
+		sizeof(context), source, reason, http_state.explicit_parse,
+	};
+	if (!zend_suhosin_http_check_measured(&context, measurement) && reason != ZEND_SUHOSIN_HTTP_INTERNAL) {
+		return false;
+	}
+	if (http_state.explicit_parse) {
+		http_state.explicit_error = context;
+	} else {
+		http_state.initial_status = reason == ZEND_SUHOSIN_HTTP_INTERNAL ? 500 :
+			(reason == ZEND_SUHOSIN_HTTP_DUPLICATE || reason == ZEND_SUHOSIN_HTTP_NORMALIZED_COLLISION
+				|| reason == ZEND_SUHOSIN_HTTP_COLLISION
+				|| reason == ZEND_SUHOSIN_HTTP_INCOMPLETE || reason == ZEND_SUHOSIN_HTTP_MALFORMED_MULTIPART ? 400 : 413);
+	}
+	return true;
+}
+
+bool php_suhosin_http_reject(zend_suhosin_http_source source, zend_suhosin_http_reason reason)
+{
+	return php_suhosin_http_reject_impl(source, reason, NULL);
+}
+
+bool php_suhosin_http_reject_measured(zend_suhosin_http_source source, zend_suhosin_http_reason reason,
+	uint64_t limit, uint64_t observed)
+{
+	const zend_suhosin_measurement measurement = { limit, observed };
+	return php_suhosin_http_reject_impl(source, reason, &measurement);
+}
+
+void php_suhosin_http_finish_initial(void)
+{
+	http_state.initial = false;
+}
+
+void php_suhosin_http_begin_explicit(void)
+{
+	http_state.explicit_parse = zend_suhosin_http_policy() != NULL;
+	http_state.explicit_error.size = 0;
+}
+
+bool php_suhosin_http_finish_explicit(void)
+{
+	http_state.explicit_parse = false;
+	if (http_state.explicit_error.size) {
+		zend_suhosin_http_context error = http_state.explicit_error;
+		http_state.explicit_error.size = 0;
+		zend_suhosin_http_throw(&error);
+		return false;
+	}
+	return true;
+}
+
+static bool php_suhosin_http_body_size(uint64_t bytes)
+{
+	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
+	if (EXPECTED(!limits)) {
+		return true;
+	}
+	if (php_suhosin_http_rejected()) {
+		return false;
+	}
+	zend_long native = REQUEST_PARSE_BODY_OPTION_GET(post_max_size, SG(post_max_size));
+	uint64_t limit = limits->raw_bytes[ZEND_SUHOSIN_HTTP_POST];
+	if (!php_suhosin_http_post_enabled(limits)) {
+		return true;
+	}
+	if (native > 0) {
+		limit = MIN(limit, (uint64_t) native);
+	}
+	return bytes <= limit || !php_suhosin_http_reject_measured(ZEND_SUHOSIN_HTTP_POST,
+		ZEND_SUHOSIN_HTTP_RAW_BYTES, limit, bytes);
+}
+
+bool php_suhosin_http_record_body(size_t bytes)
+{
+	if (UNEXPECTED(php_suhosin_http_current() && (SG(read_post_bytes) < 0
+			|| (uint64_t) bytes > INT64_MAX - (uint64_t) SG(read_post_bytes)))) {
+		int64_t received = SG(read_post_bytes);
+		SG(read_post_bytes) = INT64_MAX;
+		if (received < 0) {
+			return !php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES);
+		}
+		uint64_t observed = bytes > UINT64_MAX - (uint64_t) received ? UINT64_MAX : (uint64_t) received + bytes;
+		return !php_suhosin_http_reject_measured(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_RAW_BYTES,
+			INT64_MAX, observed);
+	}
+	SG(read_post_bytes) += bytes;
+	return php_suhosin_http_body_size(SG(read_post_bytes));
+}
+
+static void php_suhosin_http_raw_header(zend_suhosin_http_source source, const char *input)
+{
+	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
+	if (limits && input) {
+		size_t bytes = strlen(input);
+		if (bytes > limits->raw_bytes[source]) {
+			php_suhosin_http_reject_measured(source, ZEND_SUHOSIN_HTTP_RAW_BYTES, limits->raw_bytes[source], bytes);
+		}
+	}
+}
+
 SAPI_API void sapi_handle_post(void *arg)
 {
 	if (SG(request_info).post_entry && SG(request_info).content_type_dup) {
-		SG(request_info).post_entry->post_handler(SG(request_info).content_type_dup, arg);
+		if (!php_suhosin_http_rejected()) {
+			SG(request_info).post_entry->post_handler(SG(request_info).content_type_dup, arg);
+		}
 		efree(SG(request_info).content_type_dup);
 		SG(request_info).content_type_dup = NULL;
 
@@ -144,6 +279,14 @@ SAPI_API void sapi_handle_post(void *arg)
 
 SAPI_API void sapi_read_post_data(void)
 {
+	const zend_suhosin_http_limits *limits = php_suhosin_http_current();
+	if (limits) {
+		/* Content-Length is only an early check. Actual input is charged at the reader. */
+		uint64_t advertised = MAX((zend_long) 0, SG(request_info).content_length);
+		if (!php_suhosin_http_body_size(MAX(advertised, (uint64_t) SG(read_post_bytes)))) {
+			return;
+		}
+	}
 	sapi_post_entry *post_entry;
 	uint32_t content_type_length = (uint32_t)strlen(SG(request_info).content_type);
 	char *content_type = estrndup(SG(request_info).content_type, content_type_length);
@@ -174,6 +317,16 @@ SAPI_API void sapi_read_post_data(void)
 	/* now try to find an appropriate POST content handler */
 	if ((post_entry = zend_hash_str_find_ptr(&SG(known_post_content_types), content_type,
 			content_type_length)) != NULL) {
+		if (UNEXPECTED(php_suhosin_http_post_enabled(limits)
+				&& ((zend_binary_strcmp(content_type, content_type_length, ZEND_STRL(DEFAULT_POST_CONTENT_TYPE)) == 0
+					&& (post_entry->post_handler != php_std_post_handler
+						|| post_entry->post_reader != sapi_read_standard_form_data))
+					|| (zend_binary_strcmp(content_type, content_type_length, ZEND_STRL(MULTIPART_CONTENT_TYPE)) == 0
+						&& (post_entry->post_handler != rfc1867_post_handler || post_entry->post_reader))))) {
+			php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_INTERNAL);
+			efree(content_type);
+			return;
+		}
 		/* found one, register it for use */
 		SG(request_info).post_entry = post_entry;
 		post_reader_func = post_entry->post_reader;
@@ -212,7 +365,9 @@ SAPI_API size_t sapi_read_post_block(char *buffer, size_t buflen)
 
 	if (read_bytes > 0) {
 		/* gogo */
-		SG(read_post_bytes) += read_bytes;
+		if (UNEXPECTED(!php_suhosin_http_record_body(read_bytes))) {
+			return 0;
+		}
 	}
 	if (read_bytes < buflen) {
 		/* done */
@@ -242,6 +397,9 @@ SAPI_API SAPI_POST_READER_FUNC(sapi_read_standard_form_data)
 			char buffer[SAPI_POST_BLOCK_SIZE];
 
 			read_bytes = sapi_read_post_block(buffer, SAPI_POST_BLOCK_SIZE);
+			if (UNEXPECTED(php_suhosin_http_rejected())) {
+				break;
+			}
 
 			if (read_bytes > 0) {
 				if (php_stream_write(SG(request_info).request_body, buffer, read_bytes) != read_bytes) {
@@ -261,6 +419,11 @@ SAPI_API SAPI_POST_READER_FUNC(sapi_read_standard_form_data)
 				/* done */
 				break;
 			}
+		}
+		if (UNEXPECTED(php_suhosin_http_rejected())) {
+			php_stream_close(SG(request_info).request_body);
+			SG(request_info).request_body = NULL;
+			return;
 		}
 		php_stream_rewind(SG(request_info).request_body);
 	}
@@ -360,6 +523,7 @@ SAPI_API size_t sapi_apply_default_charset(char **mimetype, size_t len)
 
 SAPI_API void sapi_activate(void)
 {
+	http_state = (php_suhosin_http_state) { .initial = zend_suhosin_http_policy() != NULL };
 	zend_llist_init(&SG(sapi_headers).headers, sizeof(sapi_header_struct), (void (*)(void *)) sapi_free_header, 0);
 	SG(sapi_headers).send_default_content_type = 1;
 
@@ -394,6 +558,11 @@ SAPI_API void sapi_activate(void)
 
 	/* Handle request method */
 	if (SG(server_context)) {
+		if (UNEXPECTED(http_state.initial && (sapi_module.treat_data != php_default_treat_data
+				|| sapi_module.input_filter != php_default_input_filter))) {
+			php_suhosin_http_reject(ZEND_SUHOSIN_HTTP_POST, ZEND_SUHOSIN_HTTP_INTERNAL);
+		}
+		php_suhosin_http_raw_header(ZEND_SUHOSIN_HTTP_QUERY, SG(request_info).query_string);
 		if (PG(enable_post_data_reading)
 		&& 	SG(request_info).content_type
 		&&  SG(request_info).request_method
@@ -407,6 +576,7 @@ SAPI_API void sapi_activate(void)
 
 		/* Cookies */
 		SG(request_info).cookie_data = sapi_module.read_cookies();
+		php_suhosin_http_raw_header(ZEND_SUHOSIN_HTTP_COOKIE, SG(request_info).cookie_data);
 	}
 	if (sapi_module.activate) {
 		sapi_module.activate();
@@ -427,6 +597,7 @@ static void sapi_send_headers_free(void)
 
 SAPI_API void sapi_deactivate_module(void)
 {
+	http_state = (php_suhosin_http_state) { 0 };
 	zend_llist_destroy(&SG(sapi_headers).headers);
 	if (SG(request_info).request_body) {
 		SG(request_info).request_body = NULL;

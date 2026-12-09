@@ -4138,6 +4138,12 @@ ZEND_VM_HOT_HANDLER(129, ZEND_DO_ICALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
 
@@ -4206,6 +4212,12 @@ ZEND_VM_HOT_HANDLER(130, ZEND_DO_UCALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	ret = NULL;
 	if (RETURN_VALUE_USED(opline)) {
 		ret = EX_VAR(opline->result.var);
@@ -4249,6 +4261,12 @@ ZEND_VM_HOT_HANDLER(131, ZEND_DO_FCALL_BY_NAME, ANY, ANY, SPEC(RETVAL,OBSERVER))
 			}
 			ZEND_VM_C_GOTO(fcall_by_name_end);
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -4368,6 +4386,12 @@ ZEND_VM_HOT_HANDLER(60, ZEND_DO_FCALL, ANY, ANY, SPEC(RETVAL,OBSERVER))
 			}
 			ZEND_VM_C_GOTO(fcall_end);
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -9147,6 +9171,17 @@ ZEND_VM_HANDLER(158, ZEND_CALL_TRAMPOLINE, ANY, ANY, SPEC(OBSERVER))
 	zend_free_trampoline(fbc);
 	fbc = call->func;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		if (ret) {
+			ZVAL_UNDEF(ret);
+		}
+		zend_vm_stack_free_args(call);
+		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_free_extra_named_params(call->extra_named_params);
+		}
+		ZEND_VM_C_GOTO(trampoline_leave);
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
 			init_func_run_time_cache(&fbc->op_array);
@@ -9221,6 +9256,7 @@ ZEND_VM_HANDLER(158, ZEND_CALL_TRAMPOLINE, ANY, ANY, SPEC(OBSERVER))
 		}
 	}
 
+ZEND_VM_C_LABEL(trampoline_leave):
 	execute_data = EG(current_execute_data);
 
 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {

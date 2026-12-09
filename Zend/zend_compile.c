@@ -37,6 +37,7 @@
 #include "zend_vm.h"
 #include "zend_enum.h"
 #include "zend_observer.h"
+#include "zend_suhosin.h"
 #include "zend_call_stack.h"
 #include "zend_frameless_function.h"
 #include "zend_property_hooks.h"
@@ -4642,6 +4643,7 @@ static zend_result zend_compile_func_cufa(znode *result, zend_ast_list *args, ze
 		zend_string *name = zend_resolve_function_name(orig_name, args->child[1]->child[0]->attr, &is_fully_qualified);
 
 		if (zend_string_equals_literal_ci(name, "array_slice")
+	     && !zend_suhosin_name_marked_ex(ZEND_STRL("array_slice"))
 	     && !zend_args_contain_unpack_or_named(list)
 		 && list->children == 3
 		 && list->child[1]->kind == ZEND_AST_ZVAL) {
@@ -4997,7 +4999,7 @@ static uint32_t find_frameless_function_offset(uint32_t arity, const void *handl
 
 static const zend_frameless_function_info *find_frameless_function_info(const zend_ast_list *args, const zend_function *fbc, uint32_t type)
 {
-	if (zend_execute_internal) {
+	if (zend_execute_internal || zend_suhosin_function_marked(fbc)) {
 		return NULL;
 	}
 
@@ -5649,7 +5651,7 @@ static zend_result zend_try_compile_special_func_ex(znode *result, zend_string *
 
 static zend_result zend_try_compile_special_func(znode *result, zend_string *lcname, zend_ast_list *args, const zend_function *fbc, uint32_t type, uint32_t lineno) /* {{{ */
 {
-	if (CG(compiler_options) & ZEND_COMPILE_NO_BUILTINS) {
+	if ((CG(compiler_options) & ZEND_COMPILE_NO_BUILTINS) || zend_suhosin_function_marked(fbc)) {
 		return FAILURE;
 	}
 
@@ -9223,6 +9225,7 @@ static zend_op_array *zend_compile_func_decl_ex(
 		}
 	}
 
+	zend_suhosin_mark_function((zend_function *) op_array);
 	CG(active_op_array) = op_array;
 
 	zend_oparray_context_begin(&orig_oparray_context, op_array);

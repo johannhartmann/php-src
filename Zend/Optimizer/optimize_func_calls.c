@@ -25,6 +25,7 @@
 #include "zend_constants.h"
 #include "zend_execute.h"
 #include "zend_vm.h"
+#include "zend_suhosin.h"
 
 typedef struct _optimizer_call_info {
 	zend_function *func;
@@ -109,6 +110,7 @@ static void zend_try_inline_call(zend_op_array *op_array, const zend_op *fcall, 
 	const uint32_t no_discard = RETURN_VALUE_USED(opline) ? 0 : ZEND_ACC_NODISCARD;
 
 	if (func->type == ZEND_USER_FUNCTION
+	 && !zend_suhosin_function_marked(func)
 	 && !(func->op_array.fn_flags & (ZEND_ACC_ABSTRACT|ZEND_ACC_HAS_TYPE_HINTS|ZEND_ACC_DEPRECATED|no_discard))
 		/* TODO: function copied from trait may be inconsistent ??? */
 	 && !(func->op_array.fn_flags & (ZEND_ACC_TRAIT_CLONE))

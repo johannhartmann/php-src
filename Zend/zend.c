@@ -18,6 +18,7 @@
 
 #include "zend.h"
 #include "zend_extensions.h"
+#include "zend_suhosin.h"
 #include "zend_modules.h"
 #include "zend_constants.h"
 #include "zend_list.h"
@@ -1980,7 +1981,7 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 
 ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handle *file_handle)
 {
-	zend_op_array *op_array = zend_compile_file(file_handle, type);
+	zend_op_array *op_array = zend_suhosin_compile_file(file_handle, type);
 	if (file_handle->opened_path) {
 		zend_hash_add_empty_element(&EG(included_files), file_handle->opened_path);
 	}

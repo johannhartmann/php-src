@@ -14,6 +14,8 @@
 
 #include "php.h"
 #include "ext/standard/php_var.h"
+#include "php_suhosin_data.h"
+#include "Zend/zend_suhosin.h"
 #include "php_incomplete_class.h"
 #include "zend_portability.h"
 #include "zend_exceptions.h"
@@ -58,6 +60,7 @@ struct php_unserialize_data {
 	 * __unserialize(). O:, C: and E: values all serialize back to the same
 	 * bytes. */
 	bool              incomplete_classes_only;
+	php_suhosin_data_budget native_budget;
 	var_entries       entries;
 };
 
@@ -73,6 +76,9 @@ PHPAPI php_unserialize_data_t php_var_unserialize_init(void) {
 		d->cur_depth = 0;
 		d->max_depth = BG(unserialize_max_depth);
 		d->incomplete_classes_only = false;
+		d->native_budget = (php_suhosin_data_budget) {
+			.limits = zend_suhosin_data_policy(), .source = ZEND_SUHOSIN_DATA_NATIVE,
+		};
 		d->entries.used_slots = 0;
 		d->entries.next = NULL;
 		if (!BG(serialize_lock)) {
@@ -405,7 +411,8 @@ object = [OC];
 
 
 
-static inline zend_long parse_iv2(const unsigned char *p, const unsigned char **q)
+static inline zend_long parse_iv2_limit(const unsigned char *p, const unsigned char **q,
+	const unsigned char *limit, bool emit_warning)
 {
 	zend_ulong result = 0;
 	zend_ulong neg = 0;
@@ -418,13 +425,13 @@ static inline zend_long parse_iv2(const unsigned char *p, const unsigned char **
 		p++;
 	}
 
-	while (UNEXPECTED(*p == '0')) {
+	while ((!limit || p < limit) && UNEXPECTED(*p == '0')) {
 		p++;
 	}
 
 	start = p;
 
-	while (*p >= '0' && *p <= '9') {
+	while ((!limit || p < limit) && *p >= '0' && *p <= '9') {
 		result = result * 10 + ((zend_ulong)(*p) - '0');
 		p++;
 	}
@@ -439,11 +446,18 @@ static inline zend_long parse_iv2(const unsigned char *p, const unsigned char **
 	 	&& UNEXPECTED(p - start == MAX_LENGTH_OF_LONG - 1)
 	 	&& UNEXPECTED(*start > '2'))
 	 || UNEXPECTED(result > ZEND_LONG_MAX + neg)) {
-		php_error_docref(NULL, E_WARNING, "Numerical result out of range");
+		if (emit_warning) {
+			php_error_docref(NULL, E_WARNING, "Numerical result out of range");
+		}
 		return (!neg) ? ZEND_LONG_MAX : ZEND_LONG_MIN;
 	}
 
 	return (zend_long) ((!neg) ? result : -result);
+}
+
+static inline zend_long parse_iv2(const unsigned char *p, const unsigned char **q)
+{
+	return parse_iv2_limit(p, q, NULL, true);
 }
 
 static inline zend_long parse_iv(const unsigned char *p)
@@ -472,9 +486,69 @@ static inline size_t parse_uiv(const unsigned char *p)
 #define UNSERIALIZE_PARAMETER zval *rval, const unsigned char **p, const unsigned char *max, php_unserialize_data_t *var_hash
 #define UNSERIALIZE_PASSTHRU rval, p, max, var_hash
 
-static int php_var_unserialize_internal(UNSERIALIZE_PARAMETER);
+#define DATA_PARAMETER UNSERIALIZE_PARAMETER, php_suhosin_data_budget *budget, uint64_t depth
+#define DATA_PASSTHRU UNSERIALIZE_PASSTHRU, budget, depth
 
-static zend_always_inline int process_nested_array_data(UNSERIALIZE_PARAMETER, HashTable *ht, zend_long elements)
+static bool php_suhosin_data_exceeded_impl(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason,
+	const zend_suhosin_measurement *measurement)
+{
+	uint32_t mask = 1u << reason;
+	if (budget->denial.size) {
+		return true;
+	}
+	if (!(budget->reported & mask)) {
+		budget->reported |= mask;
+		const zend_suhosin_data_context context = { sizeof(context), budget->source, reason };
+		if (zend_suhosin_data_check_measured(&context, measurement)) {
+			budget->denial = context;
+			return true;
+		}
+	}
+	return false;
+}
+
+PHPAPI bool php_suhosin_data_exceeded(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason)
+{
+	return php_suhosin_data_exceeded_impl(budget, reason, NULL);
+}
+
+PHPAPI bool php_suhosin_data_exceeded_measured(php_suhosin_data_budget *budget, zend_suhosin_data_reason reason,
+	uint64_t limit, uint64_t observed)
+{
+	const zend_suhosin_measurement measurement = { limit, observed };
+	return php_suhosin_data_exceeded_impl(budget, reason, &measurement);
+}
+
+PHPAPI bool php_suhosin_data_check_bytes(php_suhosin_data_budget *budget, size_t length, size_t extra)
+{
+	if (!budget || !budget->limits) {
+		return true;
+	}
+	if (budget->denial.size) {
+		return false;
+	}
+	uint64_t limit = budget->limits->bytes;
+	return (length <= limit && extra <= limit - length)
+		|| !php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, limit,
+			extra > UINT64_MAX - length ? UINT64_MAX : (uint64_t) length + extra);
+}
+
+PHPAPI bool php_suhosin_data_begin(php_suhosin_data_budget *budget, zend_suhosin_data_source source, size_t bytes)
+{
+	*budget = (php_suhosin_data_budget) { .limits = zend_suhosin_data_policy(), .source = source };
+	return php_suhosin_data_check_bytes(budget, bytes, 0);
+}
+
+PHPAPI void php_suhosin_data_finish(const php_suhosin_data_budget *budget)
+{
+	if (budget->denial.size && EG(current_execute_data) && !EG(exception)) {
+		zend_suhosin_data_throw(&budget->denial);
+	}
+}
+
+static int php_var_unserialize_internal(DATA_PARAMETER);
+
+static zend_always_inline int process_nested_array_data(DATA_PARAMETER, HashTable *ht, zend_long elements)
 {
 	if (var_hash) {
 		if ((*var_hash)->max_depth > 0 && (*var_hash)->cur_depth >= (*var_hash)->max_depth) {
@@ -494,7 +568,7 @@ static zend_always_inline int process_nested_array_data(UNSERIALIZE_PARAMETER, H
 
 		ZVAL_UNDEF(&key);
 
-		if (!php_var_unserialize_internal(&key, p, max, NULL)) {
+		if (!php_var_unserialize_internal(&key, p, max, NULL, budget, depth + 1)) {
 			zval_ptr_dtor(&key);
 			goto failure;
 		}
@@ -523,7 +597,7 @@ numeric_key:
 			goto failure;
 		}
 
-		if (!php_var_unserialize_internal(data, p, max, var_hash)) {
+		if (!php_var_unserialize_internal(data, p, max, var_hash, budget, depth + 1)) {
 			goto failure;
 		}
 
@@ -601,7 +675,7 @@ static zend_always_inline bool is_incomplete_class_reserved_member(const zend_st
 		|| zend_string_equals_literal(name, MAGIC_MEMBER_ENUM_CASE);
 }
 
-static zend_always_inline int process_nested_object_data(UNSERIALIZE_PARAMETER, HashTable *ht, zend_long elements, zend_object *obj)
+static zend_always_inline int process_nested_object_data(DATA_PARAMETER, HashTable *ht, zend_long elements, zend_object *obj)
 {
 	if (var_hash) {
 		if ((*var_hash)->max_depth > 0 && (*var_hash)->cur_depth >= (*var_hash)->max_depth) {
@@ -621,7 +695,7 @@ static zend_always_inline int process_nested_object_data(UNSERIALIZE_PARAMETER, 
 
 		ZVAL_UNDEF(&key);
 
-		if (!php_var_unserialize_internal(&key, p, max, NULL)) {
+		if (!php_var_unserialize_internal(&key, p, max, NULL, budget, depth + 1)) {
 			zval_ptr_dtor(&key);
 			goto failure;
 		}
@@ -714,7 +788,7 @@ second_try:
 			goto failure;
 		}
 
-		if (!php_var_unserialize_internal(data, p, max, var_hash)) {
+		if (!php_var_unserialize_internal(data, p, max, var_hash, budget, depth + 1)) {
 			if (info) {
 				var_restore_prop_default(var_hash, obj, info, data);
 			}
@@ -840,7 +914,7 @@ static inline int object_custom(UNSERIALIZE_PARAMETER, zend_class_entry *ce, boo
 #ifdef PHP_WIN32
 # pragma optimize("", off)
 #endif
-static inline int object_common(UNSERIALIZE_PARAMETER, zend_long elements, bool has_unserialize)
+static inline int object_common(DATA_PARAMETER, zend_long elements, bool has_unserialize)
 {
 	HashTable *ht;
 	bool has_wakeup;
@@ -856,7 +930,7 @@ static inline int object_common(UNSERIALIZE_PARAMETER, zend_long elements, bool 
 		if (UNEXPECTED(!array_finit_size_mixed(&ary, elements))) {
 			return 0;
 		}
-		if (!process_nested_array_data(UNSERIALIZE_PASSTHRU, Z_ARRVAL(ary), elements)
+		if (!process_nested_array_data(DATA_PASSTHRU, Z_ARRVAL(ary), elements)
 				|| !finish_nested_data(UNSERIALIZE_PASSTHRU)) {
 			ZVAL_DEREF(rval);
 			GC_ADD_FLAGS(Z_OBJ_P(rval), IS_OBJ_DESTRUCTOR_CALLED);
@@ -887,7 +961,7 @@ static inline int object_common(UNSERIALIZE_PARAMETER, zend_long elements, bool 
 	if (UNEXPECTED(zend_hash_fextend(ht, zend_hash_num_elements(ht) + elements, HT_IS_PACKED(ht)) == FAILURE)) {
 		return 0;
 	}
-	if (!process_nested_object_data(UNSERIALIZE_PASSTHRU, ht, elements, Z_OBJ_P(rval))
+	if (!process_nested_object_data(DATA_PASSTHRU, ht, elements, Z_OBJ_P(rval))
 			|| !finish_nested_data(UNSERIALIZE_PASSTHRU)) {
 		if (has_wakeup) {
 			ZVAL_DEREF(rval);
@@ -910,13 +984,40 @@ static inline int object_common(UNSERIALIZE_PARAMETER, zend_long elements, bool 
 # pragma optimize("", on)
 #endif
 
-PHPAPI int php_var_unserialize(UNSERIALIZE_PARAMETER)
+/* Preserve native reference cleanup, but do not invoke a delayed hook from
+ * a rejected document. The checkpoint leaves earlier documents alone. */
+static void php_suhosin_cancel_callbacks(php_unserialize_data_t data, const php_suhosin_data_budget *budget)
+{
+	var_dtor_entries *entry = budget->dtor_checkpoint ? budget->dtor_checkpoint : data->first_dtor;
+	zend_long index = budget->dtor_offset;
+	for (; entry; entry = entry->next, index = 0) {
+		for (; index < entry->used_slots; index++) {
+			zval *value = &entry->data[index];
+			if (Z_EXTRA_P(value) == VAR_WAKEUP_FLAG || Z_EXTRA_P(value) == VAR_UNSERIALIZE_FLAG) {
+				GC_ADD_FLAGS(Z_OBJ_P(value), IS_OBJ_DESTRUCTOR_CALLED);
+				Z_EXTRA_P(value) = 0;
+			}
+		}
+	}
+}
+
+PHPAPI int php_suhosin_parse_data(UNSERIALIZE_PARAMETER, php_suhosin_data_budget *budget)
 {
 	var_entries *orig_var_entries = (*var_hash)->last;
 	zend_long orig_used_slots = orig_var_entries ? orig_var_entries->used_slots : 0;
 	int result;
 
-	result = php_var_unserialize_internal(UNSERIALIZE_PASSTHRU);
+	if (budget && !budget->limits) {
+		budget = NULL;
+	}
+	if (budget && !budget->checkpointed) {
+		var_dtor_entries *last = (*var_hash)->last_dtor;
+		budget->dtor_checkpoint = last;
+		budget->dtor_offset = last ? last->used_slots : 0;
+		budget->checkpointed = true;
+	}
+	result = !(budget && budget->denial.size)
+		&& php_var_unserialize_internal(UNSERIALIZE_PASSTHRU, budget, 0);
 
 	if (!result) {
 		/* If the unserialization failed, mark all elements that have been added to var_hash
@@ -934,10 +1035,34 @@ PHPAPI int php_var_unserialize(UNSERIALIZE_PARAMETER)
 		}
 	}
 
+	if (!result && budget && budget->denial.size) {
+		php_suhosin_cancel_callbacks(*var_hash, budget);
+	}
 	return result;
 }
 
-static int php_var_unserialize_internal(UNSERIALIZE_PARAMETER)
+PHPAPI bool php_suhosin_native_data_denied(php_unserialize_data_t data)
+{
+	return data->native_budget.denial.size != 0;
+}
+
+PHPAPI int php_var_unserialize(UNSERIALIZE_PARAMETER)
+{
+	php_suhosin_data_budget *budget = &(*var_hash)->native_budget;
+	if (EXPECTED(!budget->limits)) {
+		return php_suhosin_parse_data(UNSERIALIZE_PASSTHRU, NULL);
+	}
+	if (*p <= max && (uint64_t) (max - *p) > budget->limits->bytes) {
+		php_suhosin_data_exceeded_measured(budget, ZEND_SUHOSIN_DATA_BYTES, budget->limits->bytes, max - *p);
+	}
+	int result = php_suhosin_parse_data(UNSERIALIZE_PASSTHRU, budget);
+	if (!result) {
+		php_suhosin_data_finish(budget);
+	}
+	return result;
+}
+
+static int php_var_unserialize_internal(DATA_PARAMETER)
 {
 	const unsigned char *cursor, *limit, *marker, *start;
 	zval *rval_ref;
@@ -946,6 +1071,10 @@ static int php_var_unserialize_internal(UNSERIALIZE_PARAMETER)
 	cursor = *p;
 
 	if (YYCURSOR >= YYLIMIT) {
+		return 0;
+	}
+
+	if (UNEXPECTED(budget && !php_suhosin_data_token(budget, depth))) {
 		return 0;
 	}
 
@@ -1175,6 +1304,10 @@ use_double:
 		return 0;
 	}
 
+	if (!php_suhosin_data_members(budget, depth, elements)) {
+		return 0;
+	}
+
 	if (elements) {
 		/* we can't convert from packed to hash during unserialization, because
 		   reference to some zvals might be kept in var_hash (to support references) */
@@ -1192,7 +1325,7 @@ use_double:
 	 * prohibit "r:" references to non-objects, as we only generate them for objects. */
 	HT_ALLOW_COW_VIOLATION(Z_ARRVAL_P(rval));
 
-	if (!process_nested_array_data(UNSERIALIZE_PASSTHRU, Z_ARRVAL_P(rval), elements)) {
+	if (!process_nested_array_data(DATA_PASSTHRU, Z_ARRVAL_P(rval), elements)) {
 		return 0;
 	}
 
@@ -1213,7 +1346,11 @@ object ":" uiv ":" ["]	{
 	zval retval;
 	zval args[1];
 
-    if (!var_hash) return 0;
+	if (UNEXPECTED(budget && budget->limits->forbid_objects
+			&& php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_OBJECT))) {
+		return 0;
+	}
+	if (!var_hash) return 0;
 	if (*start == 'C') {
 		custom_object = 1;
 	}
@@ -1251,6 +1388,18 @@ object ":" uiv ":" ["]	{
 	if (str[0] == '\\') {
 		/* class name can't start from namespace separator */
 		return 0;
+	}
+
+	if (budget && !custom_object && max - YYCURSOR > 2) {
+		/* Preflight a valid advertised member count before autoload.
+		 * Leave malformed syntax and native diagnostics to the normal path. */
+		const unsigned char *end;
+		zend_long count = parse_iv2_limit(YYCURSOR + 2, &end, max, false);
+		if (count >= 0 && max - end >= 2 && end[0] == ':' && end[1] == '{'
+				&& !IS_FAKE_ELEM_COUNT(count, max - YYCURSOR)
+				&& !php_suhosin_data_members(budget, depth, count)) {
+			return 0;
+		}
 	}
 
 	class_name = zend_string_finit_existing_interned(str, len, /* permanent */ false, /* fallible */ true);
@@ -1424,7 +1573,7 @@ object ":" uiv ":" ["]	{
 		return 0;
 	}
 
-	if (object_init_ex(rval, ce) == FAILURE) {
+	if (!php_suhosin_data_members(budget, depth, elements) || object_init_ex(rval, ce) == FAILURE) {
 		zend_string_release_ex(class_name, 0);
 		return 0;
 	}
@@ -1439,10 +1588,14 @@ object ":" uiv ":" ["]	{
 	}
 	zend_string_release_ex(class_name, 0);
 
-	return object_common(UNSERIALIZE_PASSTHRU, elements, has_unserialize);
+	return object_common(DATA_PASSTHRU, elements, has_unserialize);
 }
 
 "E:" uiv ":" ["] {
+	if (UNEXPECTED(budget && budget->limits->forbid_objects
+			&& php_suhosin_data_exceeded(budget, ZEND_SUHOSIN_DATA_OBJECT))) {
+		return 0;
+	}
 	if (!var_hash) return 0;
 
 	size_t len = parse_uiv(start + 2);

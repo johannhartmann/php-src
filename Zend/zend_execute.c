@@ -40,6 +40,7 @@
 #include "zend_type_info.h"
 #include "zend_smart_str.h"
 #include "zend_observer.h"
+#include "zend_suhosin.h"
 #include "zend_system_id.h"
 #include "zend_call_stack.h"
 #include "zend_attributes.h"
@@ -5353,6 +5354,9 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
 				zend_file_handle file_handle;
 				zend_string *resolved_path;
 
+				if (!zend_suhosin_code_request(inc_filename, NULL, 0)) {
+					break;
+				}
 				resolved_path = zend_resolve_path(inc_filename);
 				if (EXPECTED(resolved_path)) {
 					if (zend_hash_exists(&EG(included_files), resolved_path)) {
@@ -5974,6 +5978,22 @@ static zend_always_inline zend_execute_data *_zend_vm_stack_push_call_frame(uint
 
 /* This callback disables optimization of "vm_stack_data" variable in VM */
 ZEND_API void (ZEND_FASTCALL *zend_touch_vm_stack_data)(void *vm_stack_data) = NULL;
+
+ZEND_API ZEND_COLD void zend_suhosin_discard_pending_call(zend_execute_data *call)
+{
+	uint32_t flags = ZEND_CALL_INFO(call);
+	zend_vm_stack_free_args(call);
+	if (flags & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+		zend_free_extra_named_params(call->extra_named_params);
+	}
+	if (flags & ZEND_CALL_CLOSURE) {
+		OBJ_RELEASE(ZEND_CLOSURE_OBJECT(call->func));
+	}
+	if (flags & ZEND_CALL_RELEASE_THIS) {
+		OBJ_RELEASE(Z_OBJ(call->This));
+	}
+	zend_vm_stack_free_call_frame_ex(flags, call);
+}
 
 #include "zend_vm_execute.h"
 

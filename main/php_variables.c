@@ -19,6 +19,7 @@
 #include "ext/standard/credits.h"
 #include "zend_smart_str.h"
 #include "php_variables.h"
+#include "php_suhosin_http.h"
 #include "php_globals.h"
 #include "SAPI.h"
 #include "zend_globals.h"
@@ -102,13 +103,58 @@ static bool php_is_forbidden_variable_name(const char *mangled_name, size_t mang
 	return false;
 }
 
-PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *track_vars_array)
+/* Encode the keys selected by PHP while traversing its input tree.  Integer
+ * indexes (including appends) and string indexes have separate namespaces. */
+static void php_suhosin_http_path_segment(smart_str *path, const HashTable *array, const char *key, size_t length)
+{
+	zend_ulong index;
+	if (!key) {
+		index = array->nNextFreeElement == ZEND_LONG_MIN ? 0 : (zend_ulong) array->nNextFreeElement;
+	} else if (!ZEND_HANDLE_NUMERIC_STR(key, length, index)) {
+		smart_str_appendc(path, 's');
+		smart_str_appendl(path, (const char *) &length, sizeof(length));
+		smart_str_appendl(path, key, length);
+		return;
+	}
+	smart_str_appendc(path, 'i');
+	smart_str_appendl(path, (const char *) &index, sizeof(index));
+}
+
+static zend_suhosin_http_reason php_suhosin_http_duplicate_reason(const php_suhosin_http_budget *budget,
+	zend_string *path, const char *raw, size_t raw_len)
+{
+	if (path && budget->path_sources_initialized) {
+		const zval *previous = zend_hash_find(&budget->path_sources, path);
+		if (previous && !zend_string_equals_cstr(Z_STR_P(previous), raw, raw_len)) {
+			return ZEND_SUHOSIN_HTTP_NORMALIZED_COLLISION;
+		}
+	}
+	return ZEND_SUHOSIN_HTTP_DUPLICATE;
+}
+
+static void php_suhosin_http_record_path(php_suhosin_http_budget *budget, zend_string *path,
+	const char *raw, size_t raw_len)
+{
+	if (!budget->path_sources_initialized) {
+		zend_hash_init(&budget->path_sources, 0, NULL, ZVAL_PTR_DTOR, false);
+		budget->path_sources_initialized = true;
+	}
+	zval spelling;
+	ZVAL_STRINGL(&spelling, raw, raw_len);
+	zend_hash_update(&budget->path_sources, path, &spelling);
+}
+
+static void php_register_variable_internal(const char *var_name, zval *val, zval *track_vars_array,
+	php_suhosin_http_budget *budget, const char *raw, size_t raw_len)
 {
 	char *p = NULL;
 	char *ip = NULL;		/* index pointer */
 	char *index;
 	char *var, *var_orig;
 	size_t var_len, index_len;
+	uint64_t depth = 1;
+	smart_str path = { 0 };
+	bool track_path = raw && budget && budget->limits->forbid_duplicate;
 	zval gpc_element, *gpc_element_p;
 	bool is_array = 0;
 	HashTable *symtable1 = NULL;
@@ -154,8 +200,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 
 	if (var_len==0) { /* empty variable name, or variable name with a space in it */
 		zval_ptr_dtor_nogc(val);
-		free_alloca(var_orig, use_heap);
-		return;
+		goto release_path;
 	}
 
 	if (var_len == sizeof("this")-1 && EG(current_execute_data)) {
@@ -168,8 +213,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 					if (memcmp(var, "this", sizeof("this")-1) == 0) {
 						zend_throw_error(NULL, "Cannot re-assign $this");
 						zval_ptr_dtor_nogc(val);
-						free_alloca(var_orig, use_heap);
-						return;
+						goto release_path;
 					}
 				}
 				break;
@@ -183,8 +227,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 		var_len == sizeof("GLOBALS")-1 &&
 		!memcmp(var, "GLOBALS", sizeof("GLOBALS")-1)) {
 		zval_ptr_dtor_nogc(val);
-		free_alloca(var_orig, use_heap);
-		return;
+		goto release_path;
 	}
 
 	index = var;
@@ -196,7 +239,13 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 			char *index_s;
 			size_t new_idx_len = 0;
 
-			if(++nest_level > PG(max_input_nesting_level)) {
+			if (++nest_level > PG(max_input_nesting_level)) {
+				if (budget && (PG(max_input_nesting_level) < 0
+						? php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_DEPTH)
+						: php_suhosin_http_reject_measured(budget->source, ZEND_SUHOSIN_HTTP_DEPTH,
+							PG(max_input_nesting_level), nest_level))) {
+					goto reject_variable;
+				}
 				HashTable *ht;
 				/* too many levels of nesting */
 
@@ -212,15 +261,13 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 				if (!PG(display_errors)) {
 					php_error_docref(NULL, E_WARNING, "Input variable nesting level exceeded " ZEND_LONG_FMT ". To increase the limit change max_input_nesting_level in php.ini.", PG(max_input_nesting_level));
 				}
-				free_alloca(var_orig, use_heap);
-				return;
+				goto release_path;
 			}
 
 			/* Each level retains an array, so stop once over the limit. */
 			if (ZEND_HAS_OOM()) {
 				zval_ptr_dtor_nogc(val);
-				free_alloca(var_orig, use_heap);
-				return;
+				goto release_path;
 			}
 
 			ip++;
@@ -247,25 +294,28 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 						index_len = strlen(index);
 					}
 					goto plain_var;
-					return;
 				}
 				*ip = 0;
 				new_idx_len = strlen(index_s);
 			}
 
+			if (!php_suhosin_http_depth(budget, depth)) {
+				goto reject_variable;
+			}
+			if (track_path) {
+				php_suhosin_http_path_segment(&path, symtable1, index, index_len);
+			}
 			if (!index) {
 				array_init_singleton(&gpc_element);
 				if ((gpc_element_p = zend_hash_next_index_insert(symtable1, &gpc_element)) == NULL) {
 					zend_array_destroy(Z_ARR(gpc_element));
 					zval_ptr_dtor_nogc(val);
-					free_alloca(var_orig, use_heap);
-					return;
+					goto release_path;
 				}
 			} else {
 				if (php_is_forbidden_variable_name(index, index_len, var_name)) {
 					zval_ptr_dtor_nogc(val);
-					free_alloca(var_orig, use_heap);
-					return;
+					goto release_path;
 				}
 
 				gpc_element_p = zend_symtable_str_find(symtable1, index, index_len);
@@ -278,6 +328,10 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 						gpc_element_p = Z_INDIRECT_P(gpc_element_p);
 					}
 					if (Z_TYPE_P(gpc_element_p) != IS_ARRAY) {
+						if (budget && budget->limits->forbid_collision
+								&& php_suhosin_http_reject(budget->source, ZEND_SUHOSIN_HTTP_COLLISION)) {
+							goto reject_variable;
+						}
 						zval_ptr_dtor_nogc(gpc_element_p);
 						array_init_singleton(gpc_element_p);
 					} else {
@@ -286,6 +340,7 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 				}
 			}
 			symtable1 = Z_ARRVAL_P(gpc_element_p);
+			depth++;
 			/* ip pointed to the '[' character, now obtain the key */
 			index = index_s;
 			index_len = new_idx_len;
@@ -300,17 +355,36 @@ PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *trac
 		}
 	} else {
 plain_var:
+		if (!php_suhosin_http_depth(budget, depth)) {
+			goto reject_variable;
+		}
+		if (track_path) {
+			php_suhosin_http_path_segment(&path, symtable1, index, index_len);
+			smart_str_0(&path);
+		}
 		if (!index) {
 			if (zend_hash_next_index_insert(symtable1, val) == NULL) {
 				zval_ptr_dtor_nogc(val);
+				goto release_path;
 			}
 		} else {
 			if (php_is_forbidden_variable_name(index, index_len, var_name)) {
 				zval_ptr_dtor_nogc(val);
-				free_alloca(var_orig, use_heap);
-				return;
+				goto release_path;
 			}
 
+			if (budget && (budget->limits->forbid_collision || budget->limits->forbid_duplicate)) {
+				const zval *existing = zend_symtable_str_find(symtable1, index, index_len);
+				if (existing) {
+					bool array = Z_TYPE_P(existing) == IS_ARRAY;
+					if ((array ? budget->limits->forbid_collision : budget->limits->forbid_duplicate)
+							&& php_suhosin_http_reject(budget->source,
+								array ? ZEND_SUHOSIN_HTTP_COLLISION
+									: php_suhosin_http_duplicate_reason(budget, path.s, raw, raw_len))) {
+						goto reject_variable;
+					}
+				}
+			}
 			zend_ulong idx;
 
 			/*
@@ -323,6 +397,7 @@ plain_var:
 				symtable1 == Z_ARRVAL(PG(http_globals)[TRACK_VARS_COOKIE]) &&
 				zend_symtable_str_exists(symtable1, index, index_len)) {
 				zval_ptr_dtor_nogc(val);
+				goto release_path;
 			} else if (ZEND_HANDLE_NUMERIC_STR(index, index_len, idx)) {
 				zend_hash_index_update(symtable1, idx, val);
 			} else {
@@ -330,7 +405,29 @@ plain_var:
 			}
 		}
 	}
+	if (track_path) {
+		php_suhosin_http_record_path(budget, path.s, raw, raw_len);
+	}
+	goto release_path;
+
+reject_variable:
+	zval_ptr_dtor_nogc(val);
+release_path:
+	smart_str_free(&path);
 	free_alloca(var_orig, use_heap);
+}
+
+PHPAPI void php_register_variable_ex(const char *var_name, zval *val, zval *track_vars_array)
+{
+	php_register_variable_internal(var_name, val, track_vars_array, NULL, NULL, 0);
+}
+
+void php_suhosin_register_input(const char *name, const char *value, size_t length, zval *array,
+	php_suhosin_http_budget *budget, const char *raw, size_t raw_len)
+{
+	zval entry;
+	ZVAL_STRINGL_FAST(&entry, value, length);
+	php_register_variable_internal(name, &entry, array, budget, raw, raw_len);
 }
 
 typedef struct post_var_data {
@@ -338,6 +435,7 @@ typedef struct post_var_data {
 	char *ptr;
 	char *end;
 	uint64_t cnt;
+	php_suhosin_http_budget budget;
 
 	/* Bytes in ptr that have already been scanned for '&' */
 	size_t already_scanned;
@@ -364,6 +462,10 @@ static bool add_post_var(zval *arr, post_var_data_t *var, bool eof)
 		}
 	}
 
+	if (var->budget.limits && !php_suhosin_http_start_field(&var->budget,
+			REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars)))) {
+		return false;
+	}
 	ksep = memchr(var->ptr, '=', vsep - var->ptr);
 	if (ksep) {
 		*ksep = '\0';
@@ -377,19 +479,43 @@ static bool add_post_var(zval *arr, post_var_data_t *var, bool eof)
 		vlen = 0;
 	}
 
-	php_url_decode(var->ptr, klen);
+	bool track_path = var->budget.limits && var->budget.limits->forbid_duplicate;
+	size_t raw_len = klen;
+	klen = track_path ? php_suhosin_url_decoded_length(var->ptr, klen) : php_url_decode(var->ptr, klen);
+	if (var->budget.limits) {
+		/* Decode in PHP's existing buffer and check the actual decoded sizes
+		 * before duplicating a field's bytes or inserting it into the tree. */
+		if (vlen) {
+			vlen = php_url_decode(ksep, vlen);
+		}
+		if (!php_suhosin_http_field_bytes(&var->budget, klen, vlen)) {
+			return false;
+		}
+	}
 
 	val = estrndup(ksep, vlen);
 	if (ZEND_HAS_OOM()) {
 		efree(val);
 		return 0;
 	}
-	if (vlen) {
+	if (vlen && !var->budget.limits) {
 		vlen = php_url_decode(val, vlen);
 	}
 
-	if (sapi_module.input_filter(PARSE_POST, var->ptr, &val, vlen, &new_vlen)) {
-		php_register_variable_safe(var->ptr, val, new_vlen, arr);
+	char *name = var->ptr;
+	if (track_path) {
+		name = emalloc(klen + 1);
+		php_url_decode_ex(name, var->ptr, raw_len);
+	}
+	if (sapi_module.input_filter(PARSE_POST, name, &val, vlen, &new_vlen)) {
+		if (var->budget.limits) {
+			php_suhosin_register_input(name, val, new_vlen, arr, &var->budget, track_path ? var->ptr : NULL, raw_len);
+		} else {
+			php_register_variable_safe(name, val, new_vlen, arr);
+		}
+	}
+	if (track_path) {
+		efree(name);
 	}
 	if (ZEND_HAS_OOM()) {
 		efree(val);
@@ -409,6 +535,9 @@ static inline zend_result add_post_vars(zval *arr, post_var_data_t *vars, bool e
 	vars->ptr = ZSTR_VAL(vars->str.s);
 	vars->end = ZSTR_VAL(vars->str.s) + ZSTR_LEN(vars->str.s);
 	while (add_post_var(arr, vars, eof)) {
+		if (UNEXPECTED(php_suhosin_http_rejected())) {
+			return FAILURE;
+		}
 		if (++vars->cnt > max_vars) {
 			php_error_docref(NULL, E_WARNING,
 					"Input variables exceeded %" PRIu64 ". "
@@ -424,6 +553,9 @@ static inline zend_result add_post_vars(zval *arr, post_var_data_t *vars, bool e
 		return FAILURE;
 	}
 
+	if (UNEXPECTED(php_suhosin_http_rejected())) {
+		return FAILURE;
+	}
 	if (!eof && ZSTR_VAL(vars->str.s) != vars->ptr) {
 		memmove(ZSTR_VAL(vars->str.s), vars->ptr, ZSTR_LEN(vars->str.s) = vars->end - vars->ptr);
 	}
@@ -443,6 +575,8 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
 
 	if (s && SUCCESS == php_stream_rewind(s)) {
 		memset(&post_data, 0, sizeof(post_data));
+		post_data.budget.limits = php_suhosin_http_field_limits(ZEND_SUHOSIN_HTTP_POST);
+		post_data.budget.source = ZEND_SUHOSIN_HTTP_POST;
 
 		while (!php_stream_eof(s)) {
 			char buf[SAPI_POST_HANDLER_BUFSIZ] = {0};
@@ -451,14 +585,8 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
 			if (len > 0) {
 				smart_str_appendl(&post_data.str, buf, len);
 
-				if (ZEND_HAS_OOM()) {
-					smart_str_free(&post_data.str);
-					return;
-				}
-
-				if (SUCCESS != add_post_vars(arr, &post_data, 0)) {
-					smart_str_free(&post_data.str);
-					return;
+				if (ZEND_HAS_OOM() || SUCCESS != add_post_vars(arr, &post_data, 0)) {
+					goto release_post;
 				}
 			}
 
@@ -469,8 +597,10 @@ SAPI_API SAPI_POST_HANDLER_FUNC(php_std_post_handler)
 
 		if (post_data.str.s) {
 			add_post_vars(arr, &post_data, 1);
-			smart_str_free(&post_data.str);
 		}
+release_post:
+		smart_str_free(&post_data.str);
+		php_suhosin_http_budget_release(&post_data.budget);
 	}
 }
 #undef SAPI_POST_HANDLER_BUFSIZ
@@ -485,11 +615,16 @@ SAPI_API SAPI_INPUT_FILTER_FUNC(php_default_input_filter)
 SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
 {
 	char *res = NULL, *var, *val, *separator = NULL;
-	const char *c_var;
+	const char *c_var = NULL;
 	zval array;
 	int free_buffer = 0;
 	char *strtok_buf = NULL;
 	zend_long count = 0;
+	php_suhosin_http_budget budget = { 0 };
+	if (arg == PARSE_GET || arg == PARSE_COOKIE) {
+		budget.source = arg == PARSE_GET ? ZEND_SUHOSIN_HTTP_QUERY : ZEND_SUHOSIN_HTTP_COOKIE;
+		budget.limits = php_suhosin_http_field_limits(budget.source);
+	}
 
 	ZVAL_UNDEF(&array);
 	switch (arg) {
@@ -519,6 +654,10 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
 
 	if (arg == PARSE_POST) {
 		sapi_handle_post(&array);
+		return;
+	}
+
+	if ((arg == PARSE_GET || arg == PARSE_COOKIE) && php_suhosin_http_rejected()) {
 		return;
 	}
 
@@ -562,7 +701,12 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
 	while (var) {
 		size_t val_len;
 		size_t new_val_len;
+		bool discarded_cookie = false;
+		zend_long max_input_vars = REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars));
 
+		if (budget.limits && !php_suhosin_http_start_field(&budget, MAX(max_input_vars, (zend_long) 0))) {
+			break;
+		}
 		val = strchr(var, '=');
 
 		if (arg == PARSE_COOKIE) {
@@ -571,12 +715,21 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
 				var++;
 			}
 			if (var == val || *var == '\0') {
-				goto next_cookie;
+				if (!budget.limits) {
+					goto next_cookie;
+				}
+				discarded_cookie = true;
 			}
 		}
 
-		zend_long max_input_vars = REQUEST_PARSE_BODY_OPTION_GET(max_input_vars, PG(max_input_vars));
-		if (++count > max_input_vars) {
+		/* GET and Cookie are parsed in a copy of the original SAPI bytes. */
+		const char *raw = NULL;
+		size_t raw_len = 0;
+		if (budget.limits && budget.limits->forbid_duplicate) {
+			raw = c_var + (var - res);
+			raw_len = val ? (size_t) (val - var) : strlen(var);
+		}
+		if (!discarded_cookie && ++count > max_input_vars) {
 			php_error_docref(NULL, E_WARNING, "Input variables exceeded " ZEND_LONG_FMT ". To increase the limit change max_input_vars in php.ini.", max_input_vars);
 			break;
 		}
@@ -595,14 +748,35 @@ SAPI_API SAPI_TREAT_DATA_FUNC(php_default_treat_data)
 			val_len =  0;
 		}
 
-		val = estrndup(val, val_len);
-		if (arg != PARSE_COOKIE) {
-			php_url_decode(var, strlen(var));
+		if (budget.limits) {
+			size_t name_len = strlen(var);
+			if (arg != PARSE_COOKIE) {
+				name_len = php_url_decode(var, name_len);
+			}
+			if (!php_suhosin_http_field_bytes(&budget, name_len, val_len)) {
+				break;
+			}
+			if (discarded_cookie) {
+				goto next_cookie;
+			}
+			val = estrndup(val, val_len);
+		} else {
+			val = estrndup(val, val_len);
+			if (arg != PARSE_COOKIE) {
+				php_url_decode(var, strlen(var));
+			}
 		}
 		if (sapi_module.input_filter(arg, var, &val, val_len, &new_val_len)) {
-			php_register_variable_safe(var, val, new_val_len, &array);
+			if (budget.limits) {
+				php_suhosin_register_input(var, val, new_val_len, &array, &budget, raw, raw_len);
+			} else {
+				php_register_variable_safe(var, val, new_val_len, &array);
+			}
 		}
 		efree(val);
+		if (UNEXPECTED(budget.limits && php_suhosin_http_rejected())) {
+			break;
+		}
 next_cookie:
 		var = php_strtok_r(NULL, separator, &strtok_buf);
 	}
@@ -610,6 +784,7 @@ next_cookie:
 	if (free_buffer) {
 		efree(res);
 	}
+	php_suhosin_http_budget_release(&budget);
 }
 
 static zend_always_inline int valid_environment_name(const char *name, const char *end)

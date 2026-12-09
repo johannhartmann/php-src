@@ -18,6 +18,7 @@
 #include <sys/types.h>
 
 #include "php.h"
+#include "main/php_suhosin_http.h"
 
 #include "url.h"
 #include "file.h"
@@ -580,6 +581,26 @@ PHP_FUNCTION(urldecode)
 }
 /* }}} */
 
+static zend_always_inline bool php_url_is_escape(const char *data, size_t following)
+{
+	return data[0] == '%' && following >= 2 && isxdigit((unsigned char)data[1])
+		&& isxdigit((unsigned char)data[2]);
+}
+
+size_t php_suhosin_url_decoded_length(const char *src, size_t len)
+{
+	size_t result = len;
+	while (len--) {
+		if (php_url_is_escape(src, len)) {
+			src += 2;
+			len -= 2;
+			result -= 2;
+		}
+		src++;
+	}
+	return result;
+}
+
 PHPAPI size_t php_url_decode_ex(char *dest, const char *src, size_t src_len)
 {
 	char *dest_start = dest;
@@ -589,8 +610,7 @@ PHPAPI size_t php_url_decode_ex(char *dest, const char *src, size_t src_len)
 		if (*data == '+') {
 			*dest = ' ';
 		}
-		else if (*data == '%' && src_len >= 2 && isxdigit((unsigned char)data[1])
-				 && isxdigit((unsigned char)data[2])) {
+		else if (php_url_is_escape(data, src_len)) {
 			*dest = (char) php_htoi(data + 1);
 			data += 2;
 			src_len -= 2;

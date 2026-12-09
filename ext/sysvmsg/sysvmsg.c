@@ -21,6 +21,7 @@
 #include "php_sysvmsg.h"
 #include "sysvmsg_arginfo.h"
 #include "ext/standard/php_var.h"
+#include "ext/standard/php_suhosin_data.h"
 #include "zend_smart_str.h"
 
 #include <sys/types.h>
@@ -333,9 +334,14 @@ PHP_FUNCTION(msg_receive)
 			ZVAL_UNDEF(&tmp);
 			PHP_VAR_UNSERIALIZE_INIT(var_hash);
 			int res = php_var_unserialize(&tmp, &p, p + result, &var_hash);
+			bool denied = !res && php_suhosin_native_data_denied(var_hash);
 			PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
 			if (!res) {
 				zval_ptr_dtor(&tmp);
+				if (UNEXPECTED(denied)) {
+					efree(messagebuffer);
+					RETURN_THROWS();
+				}
 				php_error_docref(NULL, E_WARNING, "Message corrupted");
 				ZEND_TRY_ASSIGN_REF_FALSE(out_message);
 				RETVAL_FALSE;

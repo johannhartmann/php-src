@@ -34,6 +34,7 @@
 #include "zend_enum.h"
 #include "zend_object_handlers.h"
 #include "zend_observer.h"
+#include "zend_suhosin.h"
 
 #include <stdarg.h>
 
@@ -3241,6 +3242,7 @@ ZEND_API zend_result zend_register_functions(zend_class_entry *scope, const zend
 		}
 
 		zend_set_function_arg_flags((zend_function*)reg_function);
+		zend_suhosin_mark_function((zend_function *) reg_function);
 
 		if (scope) {
 			zend_check_magic_method_implementation(

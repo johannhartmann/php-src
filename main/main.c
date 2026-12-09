@@ -42,6 +42,8 @@
 #include "zend.h"
 #include "zend_types.h"
 #include "zend_extensions.h"
+#include "zend_suhosin.h"
+#include "php_suhosin_http.h"
 #include "php_ini.h"
 #include "php_globals.h"
 #include "php_main.h"
@@ -1957,9 +1959,16 @@ zend_result php_request_startup(void)
 		/* We turn this off in php_execute_script() */
 		/* PG(during_request_startup) = 0; */
 
-		php_hash_environment();
-		zend_activate_modules();
-		PG(modules_activated)=1;
+		if (EXPECTED(!php_suhosin_http_status())) {
+			php_hash_environment();
+		} else {
+			memset(PG(http_globals), 0, sizeof(PG(http_globals)));
+		}
+		php_suhosin_http_finish_initial();
+		if (EXPECTED(!php_suhosin_http_status())) {
+			zend_activate_modules();
+			PG(modules_activated) = 1;
+		}
 	} zend_catch {
 		retval = FAILURE;
 	} zend_end_try();
@@ -2386,6 +2395,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	zend_startup_modules();
 
 	/* start Zend extensions */
+	zend_suhosin_begin_registration();
 	zend_startup_extensions();
 
 	zend_collect_module_handlers();
@@ -2401,6 +2411,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 
 	/* disable certain functions as requested by php.ini */
 	zend_disable_functions(zend_ini_string_literal("disable_functions"));
+	zend_suhosin_finish_registration();
 
 	/* make core report what it should */
 	if ((module = zend_hash_str_find_ptr(&module_registry, "core", sizeof("core")-1)) != NULL) {
@@ -2815,7 +2826,7 @@ PHPAPI zend_result php_lint_script(zend_file_handle *file)
 	zend_result retval = FAILURE;
 
 	zend_try {
-		op_array = zend_compile_file(file, ZEND_INCLUDE);
+		op_array = zend_suhosin_compile_file(file, ZEND_INCLUDE);
 
 		if (op_array) {
 			destroy_op_array(op_array);

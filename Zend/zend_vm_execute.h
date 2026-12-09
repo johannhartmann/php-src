@@ -1309,6 +1309,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
 
@@ -1378,6 +1384,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
 
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
@@ -1449,6 +1461,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
 
@@ -1517,6 +1535,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	ret = NULL;
 	if (0) {
 		ret = EX_VAR(opline->result.var);
@@ -1543,6 +1567,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	ret = NULL;
 	if (1) {
 		ret = EX_VAR(opline->result.var);
@@ -1568,6 +1598,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_
 
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
 
 	ret = NULL;
 	if (RETURN_VALUE_USED(opline)) {
@@ -1612,6 +1648,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 			}
 			goto fcall_by_name_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -1732,6 +1774,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 		}
 	}
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		ret = NULL;
 		if (1) {
@@ -1848,6 +1896,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_
 			}
 			goto fcall_by_name_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -1967,6 +2021,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 			}
 			goto fcall_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -2104,6 +2164,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_D
 		}
 	}
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		ret = NULL;
 		if (1) {
@@ -2237,6 +2303,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_
 			}
 			goto fcall_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -3642,6 +3714,17 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_CALL_TRAMPOLI
 	zend_free_trampoline(fbc);
 	fbc = call->func;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		if (ret) {
+			ZVAL_UNDEF(ret);
+		}
+		zend_vm_stack_free_args(call);
+		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_free_extra_named_params(call->extra_named_params);
+		}
+		goto trampoline_leave;
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
 			init_func_run_time_cache(&fbc->op_array);
@@ -3720,6 +3803,7 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_CALL_TRAMPOLI
 		}
 	}
 
+trampoline_leave:
 	execute_data = EG(current_execute_data);
 
 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {
@@ -3793,6 +3877,17 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_CALL_TRAMPOLI
 	}
 	zend_free_trampoline(fbc);
 	fbc = call->func;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		if (ret) {
+			ZVAL_UNDEF(ret);
+		}
+		zend_vm_stack_free_args(call);
+		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_free_extra_named_params(call->extra_named_params);
+		}
+		goto trampoline_leave;
+	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
@@ -3868,6 +3963,7 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV ZEND_CALL_TRAMPOLI
 		}
 	}
 
+trampoline_leave:
 	execute_data = EG(current_execute_data);
 
 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {
@@ -54337,6 +54433,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_ICA
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
 
@@ -54406,6 +54508,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_ICA
 
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
 
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
@@ -54477,6 +54585,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_IC
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	call->prev_execute_data = execute_data;
 	EG(current_execute_data) = call;
 
@@ -54545,6 +54659,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_UCA
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	ret = NULL;
 	if (0) {
 		ret = EX_VAR(opline->result.var);
@@ -54571,6 +54691,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_UCA
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	ret = NULL;
 	if (1) {
 		ret = EX_VAR(opline->result.var);
@@ -54596,6 +54722,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_UC
 
 	SAVE_OPLINE();
 	EX(call) = call->prev_execute_data;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
 
 	ret = NULL;
 	if (RETURN_VALUE_USED(opline)) {
@@ -54640,6 +54772,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FCA
 			}
 			goto fcall_by_name_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -54760,6 +54898,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FCA
 		}
 	}
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		ret = NULL;
 		if (1) {
@@ -54876,6 +55020,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FC
 			}
 			goto fcall_by_name_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -54995,6 +55145,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FCA
 			}
 			goto fcall_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -55132,6 +55288,12 @@ static ZEND_VM_HOT ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FCA
 		}
 	}
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		ret = NULL;
 		if (1) {
@@ -55265,6 +55427,12 @@ static ZEND_VM_COLD ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_DO_FC
 			}
 			goto fcall_end;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		UNDEF_RESULT();
+		zend_suhosin_discard_pending_call(call);
+		HANDLE_EXCEPTION();
 	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
@@ -56552,6 +56720,17 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_CALL_TRAMPOLINE_SP
 	zend_free_trampoline(fbc);
 	fbc = call->func;
 
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		if (ret) {
+			ZVAL_UNDEF(ret);
+		}
+		zend_vm_stack_free_args(call);
+		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_free_extra_named_params(call->extra_named_params);
+		}
+		goto trampoline_leave;
+	}
+
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
 			init_func_run_time_cache(&fbc->op_array);
@@ -56630,6 +56809,7 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_CALL_TRAMPOLINE_SP
 		}
 	}
 
+trampoline_leave:
 	execute_data = EG(current_execute_data);
 
 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {
@@ -56703,6 +56883,17 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_CALL_TRAMPOLINE_SP
 	}
 	zend_free_trampoline(fbc);
 	fbc = call->func;
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, execute_data))) {
+		if (ret) {
+			ZVAL_UNDEF(ret);
+		}
+		zend_vm_stack_free_args(call);
+		if (call_info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_free_extra_named_params(call->extra_named_params);
+		}
+		goto trampoline_leave;
+	}
 
 	if (EXPECTED(fbc->type == ZEND_USER_FUNCTION)) {
 		if (UNEXPECTED(!RUN_TIME_CACHE(&fbc->op_array))) {
@@ -56778,6 +56969,7 @@ static ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV ZEND_CALL_TRAMPOLINE_SP
 		}
 	}
 
+trampoline_leave:
 	execute_data = EG(current_execute_data);
 
 	if (!execute_data || !EX(func) || !ZEND_USER_CODE(EX(func)->type) || (call_info & ZEND_CALL_TOP)) {

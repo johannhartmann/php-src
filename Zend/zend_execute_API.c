@@ -36,6 +36,7 @@
 #include "zend_weakrefs.h"
 #include "zend_inheritance.h"
 #include "zend_observer.h"
+#include "zend_suhosin.h"
 #include "zend_call_stack.h"
 #include "zend_frameless_function.h"
 #include "zend_partial.h"
@@ -1063,6 +1064,19 @@ cleanup_args:
 			}
 			return SUCCESS;
 		}
+	}
+
+	if (UNEXPECTED(!zend_suhosin_enter(call, EG(current_execute_data)))) {
+		zend_vm_stack_free_args(call);
+		if (ZEND_CALL_INFO(call) & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+			zend_array_release(call->extra_named_params);
+		}
+		zend_vm_stack_free_call_frame(call);
+		zend_release_fcall_info_cache(fci_cache);
+		if (pinned_this) {
+			OBJ_RELEASE(pinned_this);
+		}
+		return SUCCESS;
 	}
 
 	if (UNEXPECTED(func->op_array.fn_flags & ZEND_ACC_CLOSURE)) {

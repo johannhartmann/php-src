@@ -25,6 +25,7 @@
 #include "zend_closures.h"
 #include "zend_generators_arginfo.h"
 #include "zend_observer.h"
+#include "zend_suhosin.h"
 #include "zend_vm_opcodes.h"
 
 ZEND_API zend_class_entry *zend_ce_generator;
@@ -829,6 +830,20 @@ try_again:
 		 * after the "yield from" expression. */
 	}
 
+	if (UNEXPECTED(zend_suhosin_function_marked(generator->execute_data->func))) {
+		zend_suhosin_call_phase phase = ZEND_SUHOSIN_GENERATOR_RESUME;
+		if (generator->flags & ZEND_GENERATOR_FORCED_CLOSE) {
+			phase = ZEND_SUHOSIN_GENERATOR_CLOSE;
+		} else if (generator->execute_data->opline->opcode == ZEND_GENERATOR_CREATE) {
+			phase = ZEND_SUHOSIN_GENERATOR_START;
+		}
+		if (!zend_suhosin_check(generator->execute_data, original_execute_data, phase)) {
+			EG(current_execute_data) = original_execute_data;
+			zend_generator_close(generator, false);
+			goto after_resume;
+		}
+	}
+
 	if (UNEXPECTED(generator->frozen_call_stack)) {
 		/* Restore frozen call-stack */
 		zend_generator_restore_call_stack(generator);
@@ -855,6 +870,7 @@ try_again:
 			zend_observer_fcall_end(generator->execute_data, &generator->value);
 		}
 	}
+after_resume:
 	generator->flags &= ~(ZEND_GENERATOR_CURRENTLY_RUNNING | ZEND_GENERATOR_IN_FIBER);
 
 	generator->frozen_call_stack = NULL;

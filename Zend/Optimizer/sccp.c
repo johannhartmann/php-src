@@ -17,6 +17,7 @@
 
 #include "zend_API.h"
 #include "zend_exceptions.h"
+#include "zend_suhosin.h"
 #include "zend_ini.h"
 #include "zend_type_info.h"
 #include "Optimizer/zend_optimizer_internal.h"
@@ -820,6 +821,9 @@ static inline zend_result ct_eval_func_call_ex(
 		zend_op_array *op_array, zval *result, zend_function *func, uint32_t num_args, zval **args) {
 	uint32_t i;
 	const zend_string *name = func->common.function_name;
+	if (zend_suhosin_function_marked(func)) {
+		return FAILURE;
+	}
 	if (num_args == 1 && Z_TYPE_P(args[0]) == IS_STRING &&
 			zend_optimizer_eval_special_func_call(result, name, Z_STR_P(args[0])) == SUCCESS) {
 		return SUCCESS;
@@ -1686,6 +1690,10 @@ static void sccp_visit_instr(scdf_ctx *scdf, zend_op *opline, zend_ssa_op *ssa_o
 			}
 
 			call = ctx->call_map[opline - ctx->scdf.op_array->opcodes];
+			if (!call || zend_suhosin_function_marked(call->callee_func)) {
+				SET_RESULT_BOT(result);
+				break;
+			}
 			name = CT_CONSTANT_EX(ctx->scdf.op_array, call->caller_init_opline->op2.constant);
 
 			/* We already know it can't be evaluated, don't bother checking again */

@@ -17,6 +17,9 @@
 */
 
 #include "zend_extensions.h"
+#include "zend_suhosin.h"
+#include "zend_system_id.h"
+#include "zend_exceptions.h"
 #include "zend_system_id.h"
 
 ZEND_API zend_llist zend_extensions;
@@ -217,9 +220,301 @@ void zend_startup_extensions(void)
 	zend_llist_apply_with_del(&zend_extensions, (int (*)(void *)) zend_extension_startup);
 }
 
+static zend_suhosin_call_hooks suhosin_calls;
+static zend_suhosin_code_hooks suhosin_code;
+static zend_suhosin_http_hooks suhosin_http;
+static zend_suhosin_http_limits suhosin_http_limits;
+static zend_suhosin_data_hooks suhosin_data;
+static zend_suhosin_data_limits suhosin_data_limits;
+static bool suhosin_registration_open;
+
+static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_calls.check || !hooks || hooks->size != sizeof(*hooks)
+			|| !hooks->select || !hooks->check || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "call-gate-v1", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_calls = *hooks;
+	return SUCCESS;
+}
+
+static zend_result zend_suhosin_register_code(const zend_suhosin_code_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_code.check || !hooks || hooks->size != sizeof(*hooks)
+			|| !hooks->check || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "code-admission-v2", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_code = *hooks;
+	return SUCCESS;
+}
+
+static zend_result zend_suhosin_register_http(const zend_suhosin_http_limits *limits,
+	const zend_suhosin_http_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_http.check || !limits || limits->size != sizeof(*limits)
+			|| !hooks || (hooks->size != sizeof(*hooks) && (hooks->size != sizeof(zend_suhosin_http_measured_hooks)
+				|| ((const zend_suhosin_http_measured_hooks *) hooks)->reserved))
+			|| !hooks->check || !hooks->throw_rejection || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "http-form-v3", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_http = *hooks;
+	suhosin_http_limits = *limits;
+	return SUCCESS;
+}
+
+const zend_suhosin_http_limits *zend_suhosin_http_policy(void)
+{
+	return suhosin_http.check ? &suhosin_http_limits : NULL;
+}
+
+bool zend_suhosin_http_check_measured(const zend_suhosin_http_context *context,
+	const zend_suhosin_measurement *measurement)
+{
+	if (measurement && suhosin_http.size == sizeof(zend_suhosin_http_measured_hooks)) {
+		zend_suhosin_http_measured_context measured = { *context, *measurement };
+		measured.base.size = sizeof(measured);
+		return suhosin_http.check(&measured.base);
+	}
+	return zend_suhosin_http_check(context);
+}
+
+bool zend_suhosin_http_check(const zend_suhosin_http_context *context)
+{
+	return suhosin_http.check(context);
+}
+
+void zend_suhosin_http_throw(const zend_suhosin_http_context *context)
+{
+	suhosin_http.throw_rejection(context);
+	if (!EG(exception)) {
+		zend_throw_error(NULL, "PHP input denied by the registered HTTP policy");
+	}
+}
+
+static zend_result zend_suhosin_register_data(const zend_suhosin_data_limits *limits,
+	const zend_suhosin_data_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_data.check || !limits || limits->size != sizeof(*limits)
+			|| !hooks || (hooks->size != sizeof(*hooks) && (hooks->size != sizeof(zend_suhosin_data_measured_hooks)
+				|| ((const zend_suhosin_data_measured_hooks *) hooks)->reserved))
+			|| !hooks->check || !hooks->throw_rejection || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "native-data-v4", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_data = *hooks;
+	suhosin_data_limits = *limits;
+	return SUCCESS;
+}
+
+const zend_suhosin_data_limits *zend_suhosin_data_policy(void)
+{
+	return suhosin_data.check ? &suhosin_data_limits : NULL;
+}
+
+bool zend_suhosin_data_check_measured(const zend_suhosin_data_context *context,
+	const zend_suhosin_measurement *measurement)
+{
+	if (measurement && suhosin_data.size == sizeof(zend_suhosin_data_measured_hooks)) {
+		zend_suhosin_data_measured_context measured = { *context, *measurement };
+		measured.base.size = sizeof(measured);
+		return suhosin_data.check(&measured.base);
+	}
+	return zend_suhosin_data_check(context);
+}
+
+bool zend_suhosin_data_check(const zend_suhosin_data_context *context)
+{
+	return suhosin_data.check(context);
+}
+
+void zend_suhosin_data_throw(const zend_suhosin_data_context *context)
+{
+	suhosin_data.throw_rejection(context);
+	if (!EG(exception)) {
+		zend_throw_error(NULL, "PHP data operation denied by the registered policy");
+	}
+}
+
+ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
+{
+	static const zend_suhosin_api api = {
+		ZEND_SUHOSIN_API_VERSION,
+		sizeof(zend_suhosin_api),
+		ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS,
+		zend_suhosin_register_calls,
+	};
+	static const zend_suhosin_code_api code_api = {
+		{
+			ZEND_SUHOSIN_CODE_API_VERSION,
+			sizeof(zend_suhosin_code_api),
+			ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS | ZEND_SUHOSIN_CAP_CODE_ADMISSION,
+			zend_suhosin_register_calls,
+		},
+		zend_suhosin_register_code,
+	};
+	static const zend_suhosin_http_api http_api = {
+		{
+			{
+				ZEND_SUHOSIN_HTTP_API_VERSION,
+				sizeof(zend_suhosin_http_api),
+				ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS
+					| ZEND_SUHOSIN_CAP_CODE_ADMISSION | ZEND_SUHOSIN_CAP_HTTP_FORM,
+				zend_suhosin_register_calls,
+			},
+			zend_suhosin_register_code,
+		},
+		zend_suhosin_register_http,
+	};
+	static const zend_suhosin_data_api data_api = {
+		{
+			{
+				{
+					ZEND_SUHOSIN_DATA_API_VERSION,
+					sizeof(zend_suhosin_data_api),
+					ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS
+						| ZEND_SUHOSIN_CAP_CODE_ADMISSION | ZEND_SUHOSIN_CAP_HTTP_FORM
+						| ZEND_SUHOSIN_CAP_DATA_READ | ZEND_SUHOSIN_CAP_DATA_WRITE,
+					zend_suhosin_register_calls,
+				},
+				zend_suhosin_register_code,
+			},
+			zend_suhosin_register_http,
+		},
+		zend_suhosin_register_data,
+	};
+	if (version == data_api.http.code.base.version) {
+		return &data_api.http.code.base;
+	}
+	if (version == http_api.code.base.version) {
+		return &http_api.code.base;
+	}
+	if (version == code_api.base.version) {
+		return &code_api.base;
+	}
+	return version == api.version ? &api : NULL;
+}
+
+ZEND_API bool zend_suhosin_calls_active(void)
+{
+	return suhosin_calls.check != NULL;
+}
+
+ZEND_API bool zend_suhosin_code_active(void)
+{
+	return suhosin_code.check != NULL;
+}
+
+ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t flags,
+	const zend_string *filename, const zend_file_handle *file)
+{
+	if (!suhosin_code.check) {
+		return true;
+	}
+	if (CG(compiler_options) & ZEND_COMPILE_PRELOAD) {
+		flags |= ZEND_SUHOSIN_CODE_PRELOAD;
+	}
+	if (CG(compiler_options) & ZEND_COMPILE_WITHOUT_EXECUTION) {
+		flags |= ZEND_SUHOSIN_CODE_PRECOMPILE;
+	}
+	if (file && file->primary_script) {
+		flags |= ZEND_SUHOSIN_CODE_PRIMARY;
+	}
+	const zend_suhosin_code_context context = { sizeof(context), phase, flags, filename, file };
+	const zend_object *pending = EG(exception);
+	if (suhosin_code.check(&context) == SUCCESS && EG(exception) == pending) {
+		return true;
+	}
+	if (!EG(exception) || EG(exception) == pending) {
+		if (!(flags & ZEND_SUHOSIN_CODE_SAPI_OPEN)) {
+			zend_throw_error(NULL, "PHP code entry denied by the registered code policy");
+		}
+	}
+	return false;
+}
+
+void zend_suhosin_begin_registration(void)
+{
+	suhosin_data = (zend_suhosin_data_hooks) { 0 };
+	suhosin_http = (zend_suhosin_http_hooks) { 0 };
+	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+	suhosin_registration_open = true;
+}
+
+void zend_suhosin_mark_function(zend_function *function)
+{
+	if (suhosin_calls.select && function->common.function_name && !zend_suhosin_function_marked(function)) {
+		uint32_t selector = suhosin_calls.select(function);
+		if (UNEXPECTED(selector > ZEND_SUHOSIN_MAX_CALL_SELECTOR)) {
+			zend_error_noreturn(E_CORE_ERROR, "Registered PHP call policy returned an invalid selector");
+		}
+		if (selector) {
+			function->common.fn_flags2 |= ZEND_ACC2_SUHOSIN_CALL | (selector << ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT);
+		}
+	}
+}
+
+void zend_suhosin_finish_registration(void)
+{
+	suhosin_registration_open = false;
+	if (!zend_suhosin_calls_active()) {
+		return;
+	}
+	zend_function *function;
+	ZEND_HASH_MAP_FOREACH_PTR(CG(function_table), function) {
+		zend_suhosin_mark_function(function);
+	} ZEND_HASH_FOREACH_END();
+	zend_class_entry *ce;
+	ZEND_HASH_MAP_FOREACH_PTR(CG(class_table), ce) {
+		ZEND_HASH_MAP_FOREACH_PTR(&ce->function_table, function) {
+			zend_suhosin_mark_function(function);
+		} ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
+}
+
+bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *caller,
+	zend_suhosin_call_phase phase)
+{
+	uint32_t selector = (call->func->common.fn_flags2 >> ZEND_ACC2_SUHOSIN_SELECTOR_SHIFT)
+		& ZEND_SUHOSIN_MAX_CALL_SELECTOR;
+	const zend_suhosin_call_context context = { sizeof(context), call, caller, phase, selector };
+	const zend_object *pending = EG(exception);
+	if (suhosin_calls.check && suhosin_calls.check(&context) == SUCCESS && EG(exception) == pending) {
+		return true;
+	}
+	if (!EG(exception) || EG(exception) == pending) {
+		zend_throw_error(NULL, "PHP function entry denied by the registered call policy");
+	}
+	return false;
+}
+
 
 void zend_shutdown_extensions(void)
 {
+	suhosin_data = (zend_suhosin_data_hooks) { 0 };
+	suhosin_http = (zend_suhosin_http_hooks) { 0 };
+	suhosin_code = (zend_suhosin_code_hooks) { 0 };
+	suhosin_calls = (zend_suhosin_call_hooks) { 0 };
+	suhosin_registration_open = false;
 	zend_llist_apply(&zend_extensions, (llist_apply_func_t) zend_extension_shutdown);
 	zend_llist_destroy(&zend_extensions);
 }

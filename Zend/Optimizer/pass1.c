@@ -31,6 +31,7 @@
 #include "zend_constants.h"
 #include "zend_execute.h"
 #include "zend_vm.h"
+#include "zend_suhosin.h"
 
 #define TO_STRING_NOWARN(val) do { \
 	if (Z_TYPE_P(val) < IS_ARRAY) { \
@@ -215,6 +216,11 @@ void zend_optimizer_pass1(zend_op_array *op_array, zend_optimizer_ctx *ctx)
 			    init_opline->op2_type != IS_CONST ||
 			    Z_TYPE(ZEND_OP2_LITERAL(init_opline)) != IS_STRING) {
 				/* don't collect constants after unknown function call */
+				collect_constants = false;
+				break;
+			}
+
+			if (zend_suhosin_name_marked(Z_STR(ZEND_OP2_LITERAL(init_opline)))) {
 				collect_constants = false;
 				break;
 			}

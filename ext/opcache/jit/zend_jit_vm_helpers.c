@@ -17,6 +17,7 @@
 
 #include "Zend/zend_execute.h"
 #include "Zend/zend_exceptions.h"
+#include "Zend/zend_suhosin.h"
 #include "Zend/zend_vm.h"
 #include "Zend/zend_closures.h"
 #include "Zend/zend_constants.h"
@@ -228,6 +229,19 @@ ZEND_OPCODE_HANDLER_RET ZEND_FASTCALL zend_jit_copy_extra_args_helper(ZEND_OPCOD
 ZEND_OPCODE_HANDLER_RET ZEND_FASTCALL zend_jit_copy_extra_args_helper_no_skip_recv(ZEND_OPCODE_HANDLER_ARGS)
 {
 	return zend_jit_copy_extra_args_helper_ex(ZEND_OPCODE_HANDLER_ARGS_PASSTHRU_EX false);
+}
+
+bool ZEND_FASTCALL zend_jit_suhosin_enter_helper(zend_execute_data *call, zend_execute_data *caller)
+{
+	const zend_op *opline = caller->opline;
+	if (EXPECTED(zend_suhosin_enter(call, caller))) {
+		return true;
+	}
+	if (opline && RETURN_VALUE_USED(opline)) {
+		ZVAL_UNDEF(ZEND_CALL_VAR(caller, opline->result.var));
+	}
+	zend_suhosin_discard_pending_call(call);
+	return false;
 }
 
 bool ZEND_FASTCALL zend_jit_deprecated_helper(OPLINE_D)

@@ -23,6 +23,7 @@
 #include "zend_extensions.h"
 #include "zend_compile.h"
 #include "ZendAccelerator.h"
+#include "zend_suhosin.h"
 #include "zend_modules.h"
 #include "zend_operators.h"
 #include "zend_persist.h"
@@ -1739,7 +1740,7 @@ static zend_persistent_script *cache_script_in_file_cache(zend_persistent_script
 	return store_script_in_file_cache(new_persistent_script);
 }
 
-static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_script *new_persistent_script, zend_string *key, bool *from_shared_memory)
+static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_script *new_persistent_script, zend_string *key, bool *from_shared_memory, bool *reused)
 {
 	zend_accel_hash_entry *bucket;
 	uint32_t memory_used;
@@ -1774,6 +1775,9 @@ static zend_persistent_script *cache_script_in_shared_memory(zend_persistent_scr
 			/* prefer the script already stored in SHM */
 			free_persistent_script(new_persistent_script, 1);
 			*from_shared_memory = true;
+			if (reused) {
+				*reused = true;
+			}
 			return existing_persistent_script;
 #else
 			return new_persistent_script;
@@ -2383,7 +2387,7 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
 	char *orig_file_cache = ZCG(accel_directives).file_cache;
 	/* Disable file_cache temporarily, as we can't guarantee consistency. */
 	ZCG(accel_directives).file_cache = NULL;
-	new_persistent_script = cache_script_in_shared_memory(new_persistent_script, NULL, &from_shared_memory);
+	new_persistent_script = cache_script_in_shared_memory(new_persistent_script, NULL, &from_shared_memory, NULL);
 	ZCG(accel_directives).file_cache = orig_file_cache;
 	gc_enable(orig_gc_state);
 
@@ -2404,6 +2408,19 @@ zend_op_array *zend_accel_compile_pfa(zend_ast *ast,
 }
 
 /* zend_compile() replacement */
+static bool suhosin_admit_cached_script(const zend_persistent_script *script, const zend_file_handle *file)
+{
+	if (EXPECTED(!zend_suhosin_code_active())) {
+		return true;
+	}
+	const zend_op_array *op_array = &script->script.main_op_array;
+	if (!(op_array->fn_flags2 & ZEND_ACC2_SUHOSIN_FILE) || !script->script.filename
+			|| !op_array->filename || !zend_string_equals(op_array->filename, script->script.filename)) {
+		zend_error_noreturn(E_ERROR, "OPcache script lacks registered code policy provenance");
+	}
+	return zend_suhosin_code_check(ZEND_SUHOSIN_FILE_CACHED, 0, script->script.filename, file);
+}
+
 zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 {
 	zend_persistent_script *persistent_script = NULL;
@@ -2511,6 +2528,10 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		persistent_script = NULL;
 	}
 
+	if (persistent_script && !suhosin_admit_cached_script(persistent_script, file_handle)) {
+		return NULL;
+	}
+
 	/* Make sure we only increase the currently running processes semaphore
      * once each execution (this function can be called more than once on
      * each execution)
@@ -2582,6 +2603,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		HANDLE_BLOCK_INTERRUPTIONS();
 		SHM_UNPROTECT();
 
+		bool reused = false;
 		/* Try and cache the script and assume that it is returned from_shared_memory.
 		 * If it isn't compile_and_cache_file() changes the flag to 0
 		 */
@@ -2594,7 +2616,7 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 
 			/* See GH-17246: we disable GC so that user code cannot be executed during the optimizer run. */
 			bool orig_gc_state = gc_enable(false);
-			persistent_script = cache_script_in_shared_memory(persistent_script, key, &from_shared_memory);
+			persistent_script = cache_script_in_shared_memory(persistent_script, key, &from_shared_memory, &reused);
 			gc_enable(orig_gc_state);
 		}
 
@@ -2619,6 +2641,11 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 		persistent_script->dynamic_members.last_used = ZCG(request_time);
 		SHM_PROTECT();
 		HANDLE_UNBLOCK_INTERRUPTIONS();
+
+		if (reused && !suhosin_admit_cached_script(persistent_script, file_handle)) {
+			zend_free_recorded_errors();
+			return NULL;
+		}
 
 		/* We may have switched to an existing persistent script that was persisted in
 		 * the meantime. Make sure to use its warnings if available. */
@@ -3704,6 +3731,11 @@ static zend_result accel_post_startup(void)
 		if (cb() != SUCCESS) {
 			return FAILURE;
 		}
+	}
+
+	if (UNEXPECTED(zend_suhosin_code_active())
+			&& (ZCG(accel_directives).file_cache || ZCG(accel_directives).file_cache_only)) {
+		zend_accel_error_noreturn(ACCEL_LOG_FATAL, "The registered PHP code policy does not support OPcache file cache");
 	}
 
 /********************************************/
@@ -5120,7 +5152,7 @@ static zend_result accel_preload(const char *config, bool in_child)
 		zend_op_array *op_array;
 
 		ret = SUCCESS;
-		op_array = zend_compile_file(&file_handle, ZEND_REQUIRE);
+		op_array = zend_suhosin_compile_file(&file_handle, ZEND_REQUIRE);
 		if (file_handle.opened_path) {
 			zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path);
 		}
@@ -5227,7 +5259,10 @@ static zend_result accel_preload(const char *config, bool in_child)
 			goto finish;
 		} zend_end_try();
 
-		preload_remove_empty_includes();
+		/* Keep the runtime source request, even for an otherwise empty include. */
+		if (!zend_suhosin_code_active()) {
+			preload_remove_empty_includes();
+		}
 
 		script = create_persistent_script();
 		script->ping_auto_globals_mask = ping_auto_globals_mask;

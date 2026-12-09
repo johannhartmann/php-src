@@ -16,6 +16,7 @@
 #include "php_ini.h"
 #include "url.h"
 #include "SAPI.h"
+#include "php_suhosin_http.h"
 #include "zend_exceptions.h"
 #include "basic_functions.h"
 #include "zend_enum.h"
@@ -352,7 +353,11 @@ PHP_FUNCTION(request_parse_body)
 		goto exit;
 	}
 
+	php_suhosin_http_begin_explicit();
 	sapi_read_post_data();
+	if (UNEXPECTED(php_suhosin_http_rejected())) {
+		goto exit;
+	}
 	if (!SG(request_info).post_entry) {
 		zend_throw_error(zend_ce_request_parse_body_exception, "Content-Type \"%s\" is not supported", SG(request_info).content_type);
 		goto exit;
@@ -372,11 +377,19 @@ PHP_FUNCTION(request_parse_body)
 	ZVAL_COPY_VALUE(global_post, &old_post);
 	ZVAL_COPY_VALUE(global_files, &old_files);
 
-	RETVAL_ARR(zend_new_pair(&post, &files));
+	if (UNEXPECTED(php_suhosin_http_rejected())) {
+		zval_ptr_dtor(&post);
+		zval_ptr_dtor(&files);
+	} else {
+		RETVAL_ARR(zend_new_pair(&post, &files));
+	}
 
 exit:
 	SG(request_parse_body_context).throw_exceptions = false;
 	memset(&SG(request_parse_body_context).options_cache, 0, sizeof(SG(request_parse_body_context).options_cache));
+	if (UNEXPECTED(!php_suhosin_http_finish_explicit())) {
+		RETURN_THROWS();
+	}
 }
 
 PHP_FUNCTION(http_get_last_response_headers)

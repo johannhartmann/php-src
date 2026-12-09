@@ -20,6 +20,7 @@
 #include "php.h"
 #include "ext/standard/php_array.h" /* For PHP_COUNT_* constants */
 #include "ext/standard/php_var.h"
+#include "ext/standard/php_suhosin_data.h"
 #include "zend_smart_str.h"
 #include "zend_interfaces.h"
 #include "zend_exceptions.h"
@@ -1073,6 +1074,10 @@ PHP_METHOD(SplObjectStorage, unserialize)
 	return;
 
 outexcept:
+	if (UNEXPECTED(php_suhosin_native_data_denied(var_hash))) {
+		PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
+		RETURN_THROWS();
+	}
 	PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
 	zend_throw_exception_ex(spl_ce_UnexpectedValueException, 0, "Error at offset %zd of %zd bytes", ((char*)p - buf), buf_len);
 	RETURN_THROWS();

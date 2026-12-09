@@ -26,6 +26,7 @@
 #include "sysvshm_arginfo.h"
 #include "ext/standard/info.h"
 #include "ext/standard/php_var.h"
+#include "ext/standard/php_suhosin_data.h"
 #include "zend_smart_str.h"
 
 /* SysvSharedMemory class */
@@ -340,7 +341,13 @@ PHP_FUNCTION(shm_get_var)
 
 	PHP_VAR_UNSERIALIZE_INIT(var_hash);
 	int res = php_var_unserialize(return_value, (const unsigned char **) &shm_data, (unsigned char *) shm_data + shm_var->length, &var_hash);
+	bool denied = php_suhosin_native_data_denied(var_hash);
 	PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
+	if (UNEXPECTED(denied)) {
+		zval_ptr_dtor(return_value);
+		ZVAL_UNDEF(return_value);
+		RETURN_THROWS();
+	}
 	if (res != 1) {
 		php_error_docref(NULL, E_WARNING, "Variable data in shared memory is corrupted");
 		zval_ptr_dtor(return_value);

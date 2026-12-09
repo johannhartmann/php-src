@@ -24,6 +24,7 @@
 #include "ext/standard/php_var.h"
 #include "main/SAPI.h"
 #include "zend_exceptions.h"
+#include "zend_suhosin.h"
 #include "zend_interfaces.h"
 
 static zend_class_entry *phar_ce_archive;
@@ -262,7 +263,7 @@ static phar_action_status phar_file_action(phar_archive_data *phar, phar_entry_i
 					}
 				}
 
-				new_op_array = zend_compile_file(&file_handle, ZEND_REQUIRE);
+				new_op_array = zend_suhosin_compile_file(&file_handle, ZEND_REQUIRE);
 
 				if (!new_op_array) {
 					zend_hash_str_del(&EG(included_files), name, name_len);
