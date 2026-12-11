@@ -20,6 +20,7 @@
 #define ZEND_SUHOSIN_CODE_API_VERSION 2
 #define ZEND_SUHOSIN_HTTP_API_VERSION 3
 #define ZEND_SUHOSIN_DATA_API_VERSION 4
+#define ZEND_SUHOSIN_RUNTIME_API_VERSION 5
 #define ZEND_SUHOSIN_FINGERPRINT_SIZE 32
 #define ZEND_SUHOSIN_MAX_CALL_SELECTOR 0xffffffu
 #define ZEND_SUHOSIN_CAP_INTERPRETER_CALLS (1u << 0)
@@ -28,6 +29,8 @@
 #define ZEND_SUHOSIN_CAP_HTTP_FORM         (1u << 3)
 #define ZEND_SUHOSIN_CAP_DATA_READ         (1u << 4)
 #define ZEND_SUHOSIN_CAP_DATA_WRITE        (1u << 5)
+#define ZEND_SUHOSIN_CAP_RESOURCE_POLICY    (1u << 6)
+#define ZEND_SUHOSIN_CAP_EXPANSION_BUDGETS (1u << 7)
 
 typedef enum {
 	ZEND_SUHOSIN_CALL_ENTER = 0,
@@ -247,5 +250,56 @@ typedef struct {
 	zend_suhosin_data_hooks base;
 	uintptr_t reserved;
 } zend_suhosin_data_measured_hooks;
+
+typedef enum {
+	ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ,
+	ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE,
+	ZEND_SUHOSIN_RESOURCE_NETWORK_CONNECT,
+	ZEND_SUHOSIN_RESOURCE_NETWORK_LISTEN,
+	ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC,
+	ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_READ,
+	ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_WRITE,
+	ZEND_SUHOSIN_RESOURCE_COUNT,
+} zend_suhosin_resource_operation;
+
+typedef struct {
+	size_t size;
+	zend_suhosin_resource_operation operation;
+	const char *resource;
+	size_t resource_length;
+} zend_suhosin_resource_context;
+
+typedef struct {
+	size_t size;
+	/* Return FAILURE to deny. The callback must not execute PHP code. */
+	zend_result (*check)(const zend_suhosin_resource_context *context);
+} zend_suhosin_resource_hooks;
+
+typedef enum {
+	ZEND_SUHOSIN_EXPANSION_DECOMPRESSION,
+	ZEND_SUHOSIN_EXPANSION_ARCHIVE,
+	ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT,
+} zend_suhosin_expansion_source;
+
+typedef struct {
+	size_t size;
+	zend_suhosin_expansion_source source;
+	uint64_t operation_bytes;
+	uint64_t added_bytes;
+} zend_suhosin_expansion_context;
+
+typedef struct {
+	size_t size;
+	/* Return FAILURE before the caller publishes the charged output. */
+	zend_result (*charge)(const zend_suhosin_expansion_context *context);
+} zend_suhosin_expansion_hooks;
+
+typedef struct {
+	zend_suhosin_data_api data;
+	zend_result (*register_resources)(const zend_suhosin_resource_hooks *hooks,
+		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+	zend_result (*register_expansion)(const zend_suhosin_expansion_hooks *hooks,
+		const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE]);
+} zend_suhosin_runtime_api;
 
 #endif

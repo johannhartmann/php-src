@@ -8,7 +8,7 @@ $zip = new ZipArchive();
 $zip->open(__DIR__ . "/bug81420.zip");
 $destination = __DIR__ . "/bug81420";
 mkdir($destination);
-$zip->extractTo($destination);
+var_dump($zip->extractTo($destination));
 var_dump(file_exists("$destination/nt1/zzr_noharm.php"));
 ?>
 --CLEAN--
@@ -18,5 +18,7 @@ $destination = __DIR__ . "/bug81420";
 @rmdir("$destination/nt1");
 @rmdir($destination);
 ?>
---EXPECT--
-bool(true)
+--EXPECTF--
+Warning: ZipArchive::extractTo(): Cannot extract unsafe archive path "%s" in %s on line %d
+bool(false)
+bool(false)

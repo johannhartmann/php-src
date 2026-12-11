@@ -511,6 +511,13 @@ ZEND_ATTRIBUTE_DEPRECATED
 PHPAPI size_t _php_stream_copy_to_stream(php_stream *src, php_stream *dest, size_t maxlen STREAMS_DC);
 #define php_stream_copy_to_stream(src, dest, maxlen)	_php_stream_copy_to_stream((src), (dest), (maxlen) STREAMS_CC)
 PHPAPI zend_result _php_stream_copy_to_stream_ex(php_stream *src, php_stream *dest, size_t maxlen, size_t *len STREAMS_DC);
+PHPAPI php_stream *php_stream_open_safe_extraction(const char *destination,
+	const char *relative_path, int mode, bool overwrite);
+PHPAPI bool php_stream_mkdir_safe_extraction(const char *destination,
+	const char *relative_path, int mode);
+PHPAPI bool php_stream_unlink_safe_extraction(const char *destination,
+	const char *relative_path);
+PHPAPI bool php_stream_is_safe_extraction_path(const char *relative_path, size_t relative_path_len);
 #define php_stream_copy_to_stream_ex(src, dest, maxlen, len)	_php_stream_copy_to_stream_ex((src), (dest), (maxlen), (len) STREAMS_CC)
 
 

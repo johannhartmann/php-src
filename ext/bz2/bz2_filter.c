@@ -18,6 +18,7 @@
 
 #include "php.h"
 #include "php_bz2.h"
+#include "Zend/zend_suhosin.h"
 
 /* {{{ data structure */
 
@@ -43,6 +44,7 @@ typedef struct _php_bz2_filter_data {
 	/* Configuration for reset - immutable */
 	int blockSize100k;  /* compress only */
 	int workFactor;     /* compress only */
+	uint64_t output_bytes;
 } php_bz2_filter_data;
 
 /* }}} */
@@ -146,6 +148,12 @@ static php_stream_filter_status_t php_bz2_decompress_filter(
 			if (data->strm.avail_out < data->outbuf_len) {
 				php_stream_bucket *out_bucket;
 				size_t bucketlen = data->outbuf_len - data->strm.avail_out;
+				if (!zend_suhosin_expansion_charge(ZEND_SUHOSIN_EXPANSION_DECOMPRESSION,
+						&data->output_bytes, bucketlen)) {
+					php_error_docref(NULL, E_WARNING, "decompression output budget exceeded");
+					php_stream_bucket_delref(bucket);
+					return PSFS_ERR_FATAL;
+				}
 				out_bucket = php_stream_bucket_new(stream, estrndup(data->outbuf, bucketlen), bucketlen, 1, 0);
 				php_stream_bucket_append(buckets_out, out_bucket);
 				data->strm.avail_out = data->outbuf_len;
@@ -168,6 +176,11 @@ static php_stream_filter_status_t php_bz2_decompress_filter(
 			status = BZ2_bzDecompress(&(data->strm));
 			if (data->strm.avail_out < data->outbuf_len) {
 				size_t bucketlen = data->outbuf_len - data->strm.avail_out;
+				if (!zend_suhosin_expansion_charge(ZEND_SUHOSIN_EXPANSION_DECOMPRESSION,
+						&data->output_bytes, bucketlen)) {
+					php_error_docref(NULL, E_WARNING, "decompression output budget exceeded");
+					return PSFS_ERR_FATAL;
+				}
 
 				bucket = php_stream_bucket_new(stream, estrndup(data->outbuf, bucketlen), bucketlen, 1, 0);
 				php_stream_bucket_append(buckets_out, bucket);

@@ -23,6 +23,8 @@ static bool p1_registered;
 static bool p2_registered;
 static bool p3_registered;
 static bool p4_registered;
+static bool p5_resources_registered;
+static bool p5_expansion_registered;
 
 zend_result suhosin_ng_check_code(const zend_suhosin_code_context *context);
 
@@ -240,6 +242,69 @@ static void suhosin_ng_throw_data(const zend_suhosin_data_context *context)
 		suhosin_ng_data_reasons[context->reason]);
 }
 
+static const char *const suhosin_ng_resource_operations[ZEND_SUHOSIN_RESOURCE_COUNT] = {
+	[ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ] = "filesystem_read",
+	[ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE] = "filesystem_write",
+	[ZEND_SUHOSIN_RESOURCE_NETWORK_CONNECT] = "network_connect",
+	[ZEND_SUHOSIN_RESOURCE_NETWORK_LISTEN] = "network_listen",
+	[ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC] = "process_exec",
+	[ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_READ] = "environment_read",
+	[ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_WRITE] = "environment_write",
+};
+
+static zend_result suhosin_ng_check_resource(const zend_suhosin_resource_context *context)
+{
+	if (!context || context->size != sizeof(*context)
+			|| (unsigned int) context->operation >= ZEND_SUHOSIN_RESOURCE_COUNT
+			|| (!context->resource && context->resource_length)) {
+		zend_error_noreturn(E_ERROR, "suhosin-ng: invalid P5 resource context");
+	}
+	const suhosin_ng_policy *policy = suhosin_ng_active_policy();
+	if (policy->resources[context->operation] != SUHOSIN_NG_DENY) {
+		return SUCCESS;
+	}
+	return suhosin_ng_violation_status(suhosin_ng_resource_operations[context->operation],
+		"resources", "resource_denied", false) ? FAILURE : SUCCESS;
+}
+
+static zend_result suhosin_ng_charge_expansion(const zend_suhosin_expansion_context *context)
+{
+	static const char *const operations[ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT] = {
+		[ZEND_SUHOSIN_EXPANSION_DECOMPRESSION] = "decompression",
+		[ZEND_SUHOSIN_EXPANSION_ARCHIVE] = "archive_extraction",
+	};
+	static const char *const rules[ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT] = {
+		[ZEND_SUHOSIN_EXPANSION_DECOMPRESSION] = "expansion.decompression_bytes",
+		[ZEND_SUHOSIN_EXPANSION_ARCHIVE] = "expansion.archive_bytes",
+	};
+	if (!context || context->size != sizeof(*context)
+			|| (unsigned int) context->source >= ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT) {
+		zend_error_noreturn(E_ERROR, "suhosin-ng: invalid P5 expansion context");
+	}
+	const suhosin_ng_policy *policy = suhosin_ng_active_policy();
+	suhosin_ng_request *request = suhosin_ng_active_request();
+	uint64_t request_total = UINT64_MAX - request->expansion_bytes < context->added_bytes
+		? UINT64_MAX : request->expansion_bytes + context->added_bytes;
+	if (context->operation_bytes > policy->expansion[context->source]) {
+		zend_suhosin_measurement measurement = {
+			policy->expansion[context->source], context->operation_bytes,
+		};
+		if (suhosin_ng_violation_status_measured(operations[context->source], rules[context->source],
+				"output_bytes_exceeded", false, &measurement)) {
+			return FAILURE;
+		}
+	}
+	if (request_total > policy->expansion_request) {
+		zend_suhosin_measurement measurement = { policy->expansion_request, request_total };
+		if (suhosin_ng_violation_status_measured(operations[context->source], "expansion.request_bytes",
+				"request_output_bytes_exceeded", false, &measurement)) {
+			return FAILURE;
+		}
+	}
+	request->expansion_bytes = request_total;
+	return SUCCESS;
+}
+
 const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 {
 	static const zend_suhosin_call_hooks hooks = {
@@ -260,10 +325,26 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	static const zend_suhosin_data_measured_hooks measured_data = {
 		{ sizeof(zend_suhosin_data_measured_hooks), suhosin_ng_check_data, suhosin_ng_throw_data }, 0,
 	};
+	static const zend_suhosin_resource_hooks resource_hooks = {
+		sizeof(zend_suhosin_resource_hooks), suhosin_ng_check_resource,
+	};
+	static const zend_suhosin_expansion_hooks expansion_hooks = {
+		sizeof(zend_suhosin_expansion_hooks), suhosin_ng_charge_expansion,
+	};
 	const zend_suhosin_api *(*get_api)(uint32_t) = dlsym(RTLD_DEFAULT, "zend_suhosin_get_api");
+	const zend_suhosin_api *runtime_base = get_api ? get_api(ZEND_SUHOSIN_RUNTIME_API_VERSION) : NULL;
+	const zend_suhosin_runtime_api *runtime_api = NULL;
+	if (runtime_base && runtime_base->version == ZEND_SUHOSIN_RUNTIME_API_VERSION
+			&& runtime_base->size == sizeof(*runtime_api)
+			&& (runtime_base->capabilities & (ZEND_SUHOSIN_CAP_RESOURCE_POLICY | ZEND_SUHOSIN_CAP_EXPANSION_BUDGETS))
+				== (ZEND_SUHOSIN_CAP_RESOURCE_POLICY | ZEND_SUHOSIN_CAP_EXPANSION_BUDGETS)) {
+		runtime_api = (const zend_suhosin_runtime_api *) runtime_base;
+	}
 	const zend_suhosin_api *data_base = get_api ? get_api(ZEND_SUHOSIN_DATA_API_VERSION) : NULL;
 	const zend_suhosin_data_api *data_api = NULL;
-	if (data_base && data_base->version == ZEND_SUHOSIN_DATA_API_VERSION && data_base->size == sizeof(*data_api)
+	if (runtime_api) {
+		data_api = &runtime_api->data;
+	} else if (data_base && data_base->version == ZEND_SUHOSIN_DATA_API_VERSION && data_base->size == sizeof(*data_api)
 			&& (data_base->capabilities & (ZEND_SUHOSIN_CAP_DATA_READ | ZEND_SUHOSIN_CAP_DATA_WRITE))
 				== (ZEND_SUHOSIN_CAP_DATA_READ | ZEND_SUHOSIN_CAP_DATA_WRITE)) {
 		data_api = (const zend_suhosin_data_api *) data_base;
@@ -279,7 +360,7 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	if (base && base->version == ZEND_SUHOSIN_CODE_API_VERSION && base->size == sizeof(*code_api)) {
 		code_api = (const zend_suhosin_code_api *) base;
 	}
-	core_api = data_api ? data_base : http_api ? http_base : code_api ? base
+	core_api = runtime_api ? runtime_base : data_api ? data_base : http_api ? http_base : code_api ? base
 		: get_api ? get_api(ZEND_SUHOSIN_API_VERSION) : NULL;
 	if (core_api && !code_api && !http_api && !data_api && (core_api->version != ZEND_SUHOSIN_API_VERSION || core_api->size != sizeof(*core_api))) {
 		core_api = NULL;
@@ -288,6 +369,8 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 	p2_registered = false;
 	p3_registered = false;
 	p4_registered = false;
+	p5_resources_registered = false;
+	p5_expansion_registered = false;
 	if (!policy->engine) {
 		return NULL;
 	}
@@ -337,6 +420,21 @@ const char *suhosin_ng_engine_attach(const suhosin_ng_policy *policy)
 		}
 		p4_registered = true;
 	}
+	if (policy->runtime_policy) {
+		if (!runtime_api || !runtime_api->register_resources || !runtime_api->register_expansion) {
+			return "resources and expansion require the P5 runtime API";
+		}
+		if (runtime_api->register_resources(&resource_hooks, fingerprint) != SUCCESS) {
+			return "could not register engine P5 resource policy at startup";
+		}
+		p5_resources_registered = true;
+		if (policy->expansion_policy) {
+			if (runtime_api->register_expansion(&expansion_hooks, fingerprint) != SUCCESS) {
+				return "could not register engine P5 expansion policy at startup";
+			}
+			p5_expansion_registered = true;
+		}
+	}
 	return NULL;
 }
 
@@ -367,5 +465,11 @@ void suhosin_ng_engine_info(void)
 	if (p4_registered) {
 		php_info_print_table_row(2, "P4 native data reads", mode);
 		php_info_print_table_row(2, "P4 session commits", mode);
+	}
+	if (p5_resources_registered) {
+		php_info_print_table_row(2, "P5 resource policy", mode);
+	}
+	if (p5_expansion_registered) {
+		php_info_print_table_row(2, "P5 expansion budgets", mode);
 	}
 }

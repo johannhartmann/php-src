@@ -106,6 +106,11 @@ typedef struct {
 	suhosin_ng_session_policy session;
 	zend_suhosin_http_limits http;
 	zend_suhosin_data_limits data;
+	suhosin_ng_action resources[ZEND_SUHOSIN_RESOURCE_COUNT];
+	uint64_t expansion[ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT];
+	uint64_t expansion_request;
+	bool runtime_policy;
+	bool expansion_policy;
 	zend_long max_events;
 	char fingerprint[65];
 } suhosin_ng_policy;
@@ -129,6 +134,7 @@ typedef struct {
 	bool initialized;
 	bool explicit_form_active;
 	suhosin_ng_form_attempt initial_form, explicit_form;
+	uint64_t expansion_bytes;
 } suhosin_ng_request;
 
 const char *suhosin_ng_policy_load(suhosin_ng_policy *policy, const char *path);

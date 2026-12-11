@@ -188,6 +188,11 @@ const char *suhosin_ng_policy_load(suhosin_ng_policy *policy, const char *path)
 	size_t length = 0;
 	const char *error = NULL;
 
+	for (uint32_t i = 0; i < ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT; i++) {
+		policy->expansion[i] = UINT64_MAX;
+	}
+	policy->expansion_request = UINT64_MAX;
+
 	if (!path || path[0] != '/') {
 		return "policy_file must be an absolute path";
 	}

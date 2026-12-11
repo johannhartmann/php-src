@@ -22,6 +22,7 @@
 #include "ext/standard/basic_functions.h"
 #include "ext/date/php_date.h"
 #include "zend_smart_str.h"
+#include "zend_suhosin.h"
 
 #ifdef HAVE_SYS_WAIT_H
 #include <sys/wait.h>
@@ -552,6 +553,14 @@ PHPAPI bool php_mail(const char *to, const char *subject, const char *message, c
 		spprintf(&sendmail_cmd, 0, "%s %pS", sendmail_path, extra_cmd);
 	} else {
 		sendmail_cmd = (char*)sendmail_path;
+	}
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC,
+			sendmail_cmd, strlen(sendmail_cmd))) {
+		if (extra_cmd != NULL) {
+			efree(sendmail_cmd);
+		}
+		php_error_docref(NULL, E_WARNING, "Mail transport execution denied by security policy");
+		MAIL_RET(false);
 	}
 
 #if PHP_SIGCHILD

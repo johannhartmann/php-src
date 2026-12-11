@@ -26,6 +26,8 @@
 #include "zend_interfaces.h"
 #include "zend_exceptions.h"
 #include "php_zip.h"
+#include "Zend/zend_suhosin.h"
+#include "main/streams/php_stream_plain_wrapper.h"
 #include "php_zip_arginfo.h"
 
 #include "php_glob.h"
@@ -151,7 +153,8 @@ static int php_zip_file_error(struct zip_file *zf, const char **message)
 /* }}} */
 
 /* {{{ php_zip_extract_file */
-static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, size_t file_len, zip_int64_t idx)
+static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, size_t file_len,
+	zip_int64_t idx, uint64_t *expansion_bytes)
 {
 	php_stream_statbuf ssb;
 	struct zip_file *zf;
@@ -159,6 +162,7 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 	char b[8192];
 	int n, ret;
 	php_stream *stream;
+	php_stream_wrapper *destination_wrapper;
 	char *fullpath;
 	char *file_dirname_fullpath;
 	char file_dirname[MAXPATHLEN];
@@ -175,6 +179,14 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 			return false;
 		}
 	}
+	if (!php_stream_is_safe_extraction_path(file, file_len)) {
+		if (file_len == 0) {
+			return false;
+		}
+		php_error_docref(NULL, E_WARNING, "Cannot extract unsafe archive path \"%s\"", file);
+		return false;
+	}
+	destination_wrapper = php_stream_locate_url_wrapper(dest, NULL, 0);
 	new_state.cwd = emalloc(1);
 	new_state.cwd[0] = '\0';
 	new_state.cwd_length = 0;
@@ -221,7 +233,10 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 
 	/* let see if the path already exists */
 	if (php_stream_stat_path_ex(file_dirname_fullpath, PHP_STREAM_URL_STAT_QUIET, &ssb, NULL) < 0) {
-		ret = php_stream_mkdir(file_dirname_fullpath, 0777,  PHP_STREAM_MKDIR_RECURSIVE|REPORT_ERRORS, NULL);
+		ret = is_dir_only
+			? php_stream_mkdir_safe_extraction(dest, path_cleaned, 0777)
+			: (!dir_len || (dir_len == 1 && file_dirname[0] == '.'))
+				|| php_stream_mkdir_safe_extraction(dest, file_dirname, 0777);
 		if (!ret) {
 			efree(file_dirname_fullpath);
 			if (!is_dir_only) {
@@ -272,7 +287,9 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 		goto done;
 	}
 
-	stream = php_stream_open_wrapper(fullpath, "w+b", REPORT_ERRORS, NULL);
+	stream = destination_wrapper && destination_wrapper != &php_plain_files_wrapper
+		? php_stream_open_wrapper(fullpath, "w+b", REPORT_ERRORS, NULL)
+		: php_stream_open_safe_extraction(dest, path_cleaned, 0666, true);
 
 	if (stream == NULL) {
 		n = -1;
@@ -283,6 +300,11 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 	n = 0;
 
 	while ((n=zip_fread(zf, b, sizeof(b))) > 0) {
+		if (!zend_suhosin_expansion_charge(ZEND_SUHOSIN_EXPANSION_ARCHIVE, expansion_bytes, n)) {
+			php_error_docref(NULL, E_WARNING, "archive extraction output budget exceeded");
+			n = -1;
+			break;
+		}
 		if (php_stream_write(stream, b, n) != n) {
 			n = -1;
 			break;
@@ -296,16 +318,24 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 			php_error_docref(NULL, E_WARNING, "Cannot extract \"%s\": \"%s\"", file, message);
 		}
 		php_stream_close(stream);
+		if (destination_wrapper && destination_wrapper != &php_plain_files_wrapper) {
+			if (destination_wrapper->wops->unlink) {
+				destination_wrapper->wops->unlink(destination_wrapper, fullpath, 0, NULL);
+			}
+		} else {
+			php_stream_unlink_safe_extraction(dest, path_cleaned);
+		}
 		zip_fclose(zf);
 		goto done;
 	}
 
-	if (stream->wrapper->wops->stream_metadata) {
-		struct utimbuf ut;
-
-		ut.modtime = ut.actime = sb.mtime;
-		stream->wrapper->wops->stream_metadata(stream->wrapper, fullpath, PHP_STREAM_META_TOUCH, &ut, NULL);
+#ifdef HAVE_FUTIMENS
+	int fd;
+	if (php_stream_cast(stream, PHP_STREAM_AS_FD, (void *) &fd, 0) == SUCCESS) {
+		struct timespec times[2] = {{sb.mtime, 0}, {sb.mtime, 0}};
+		(void) futimens(fd, times);
 	}
+#endif
 
 	php_stream_close(stream);
 	n = zip_fclose(zf) == 0 ? 0 : -1;
@@ -3047,6 +3077,7 @@ PHP_METHOD(ZipArchive, extractTo)
 	char *pathto;
 	size_t pathto_len;
 	int ret;
+	uint64_t expansion_bytes = 0;
 
 	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_PATH(pathto, pathto_len)
@@ -3069,7 +3100,7 @@ PHP_METHOD(ZipArchive, extractTo)
 	ZIP_FROM_OBJECT(intern, self);
 
 	if (files_str) {
-		if (!php_zip_extract_file(intern, pathto, ZSTR_VAL(files_str), ZSTR_LEN(files_str), -1)) {
+		if (!php_zip_extract_file(intern, pathto, ZSTR_VAL(files_str), ZSTR_LEN(files_str), -1, &expansion_bytes)) {
 			RETURN_FALSE;
 		}
 	} else if (files_ht) {
@@ -3081,7 +3112,7 @@ PHP_METHOD(ZipArchive, extractTo)
 		ZEND_HASH_FOREACH_VAL(files_ht, zval_file) {
 			ZVAL_DEREF(zval_file);
 			if (Z_TYPE_P(zval_file) == IS_STRING) {
-				if (!php_zip_extract_file(intern, pathto, Z_STRVAL_P(zval_file), Z_STRLEN_P(zval_file), -1)) {
+				if (!php_zip_extract_file(intern, pathto, Z_STRVAL_P(zval_file), Z_STRLEN_P(zval_file), -1, &expansion_bytes)) {
 					RETURN_FALSE;
 				}
 			} else {
@@ -3100,7 +3131,7 @@ PHP_METHOD(ZipArchive, extractTo)
 
 		for (i = 0; i < filecount; i++) {
 			const char *file = zip_get_name(intern, i, ZIP_FL_UNCHANGED);
-			if (!file || !php_zip_extract_file(intern, pathto, file, strlen(file), i)) {
+			if (!file || !php_zip_extract_file(intern, pathto, file, strlen(file), i, &expansion_bytes)) {
 					RETURN_FALSE;
 			}
 		}

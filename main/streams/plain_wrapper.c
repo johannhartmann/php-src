@@ -342,6 +342,150 @@ PHPAPI php_stream *_php_stream_fopen_from_fd(int fd, const char *mode, const cha
 	return stream;
 }
 
+PHPAPI bool php_stream_is_safe_extraction_path(const char *relative_path, size_t relative_path_len)
+{
+	if (!relative_path || !relative_path_len || IS_ABSOLUTE_PATH(relative_path, relative_path_len)) {
+		return false;
+	}
+
+	const char *part = relative_path;
+	const char *end = relative_path + relative_path_len;
+	while (part < end) {
+		const char *slash = memchr(part, '/', end - part);
+		size_t length = slash ? (size_t) (slash - part) : (size_t) (end - part);
+		if (!length || (length == 1 && part[0] == '.')
+				|| (length == 2 && part[0] == '.' && part[1] == '.')) {
+			return false;
+		}
+		if (!slash) {
+			break;
+		}
+		part = slash + 1;
+	}
+	return true;
+}
+
+static int php_stream_safe_extraction_parent(const char *destination, const char *relative_path,
+	int mode, const char **leaf)
+{
+#if defined(HAVE_OPENAT) && defined(HAVE_MKDIRAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+	if (!destination || !php_stream_is_safe_extraction_path(relative_path, strlen(relative_path))) {
+		errno = EINVAL;
+		return -1;
+	}
+	int current = open(destination, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (current < 0) {
+		return -1;
+	}
+	const char *part = relative_path;
+	for (;;) {
+		const char *slash = strchr(part, '/');
+		size_t length = slash ? (size_t) (slash - part) : strlen(part);
+		if (!length || (length == 1 && part[0] == '.')
+				|| (length == 2 && part[0] == '.' && part[1] == '.')) {
+			close(current);
+			errno = EINVAL;
+			return -1;
+		}
+		if (!slash || !slash[1]) {
+			*leaf = part;
+			return current;
+		}
+		char *component = estrndup(part, length);
+		int next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (next < 0 && errno == ENOENT) {
+			if (mkdirat(current, component, mode) == 0 || errno == EEXIST) {
+				next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			}
+		}
+		efree(component);
+		close(current);
+		if (next < 0) {
+			return -1;
+		}
+		current = next;
+		part = slash + 1;
+	}
+#else
+	(void) destination;
+	(void) relative_path;
+	(void) mode;
+	(void) leaf;
+	errno = ENOTSUP;
+	return -1;
+#endif
+}
+
+PHPAPI php_stream *php_stream_open_safe_extraction(const char *destination,
+	const char *relative_path, int mode, bool overwrite)
+{
+	const char *leaf = NULL;
+	int parent = php_stream_safe_extraction_parent(destination, relative_path, mode, &leaf);
+	if (parent < 0) {
+		return NULL;
+	}
+#if defined(HAVE_OPENAT) && defined(O_NOFOLLOW)
+	int flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (overwrite ? O_TRUNC : O_EXCL);
+	int fd = openat(parent, leaf, flags, mode);
+	close(parent);
+	if (fd < 0) {
+		return NULL;
+	}
+	php_stream *stream = php_stream_fopen_from_fd_rel(fd, "w+b", NULL, true);
+	if (!stream) {
+		close(fd);
+	}
+	return stream;
+#else
+	close(parent);
+	errno = ENOTSUP;
+	return NULL;
+#endif
+}
+
+PHPAPI bool php_stream_mkdir_safe_extraction(const char *destination,
+	const char *relative_path, int mode)
+{
+	const char *leaf = NULL;
+	int parent = php_stream_safe_extraction_parent(destination, relative_path, mode, &leaf);
+	if (parent < 0) {
+		return false;
+	}
+#if defined(HAVE_MKDIRAT) && defined(HAVE_OPENAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+	bool created = mkdirat(parent, leaf, mode) == 0 || errno == EEXIST;
+	int directory = created ? openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+	close(parent);
+	if (directory < 0) {
+		return false;
+	}
+	close(directory);
+	return true;
+#else
+	close(parent);
+	errno = ENOTSUP;
+	return false;
+#endif
+}
+
+PHPAPI bool php_stream_unlink_safe_extraction(const char *destination,
+	const char *relative_path)
+{
+	const char *leaf = NULL;
+	int parent = php_stream_safe_extraction_parent(destination, relative_path, 0777, &leaf);
+	if (parent < 0) {
+		return false;
+	}
+#if defined(HAVE_UNLINKAT)
+	bool removed = unlinkat(parent, leaf, 0) == 0 || errno == ENOENT;
+	close(parent);
+	return removed;
+#else
+	close(parent);
+	errno = ENOTSUP;
+	return false;
+#endif
+}
+
 PHPAPI php_stream *_php_stream_fopen_from_file(FILE *file, const char *mode STREAMS_DC)
 {
 	php_stream *stream = php_stream_fopen_from_file_int_rel(file, mode);

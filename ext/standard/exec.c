@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include "php.h"
+#include "Zend/zend_suhosin.h"
 #include <ctype.h>
 #include "php_string.h"
 #include "ext/standard/file.h"
@@ -118,6 +119,9 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 #if PHP_SIGCHILD
 	void (*sig_handler)(int) = signal(SIGCHLD, SIG_DFL);
 #endif
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC, cmd, strlen(cmd))) {
+		return -1;
+	}
 
 #ifdef PHP_WIN32
 	fp = VCWD_POPEN(cmd, "rb");
@@ -508,6 +512,9 @@ PHP_FUNCTION(shell_exec)
 	if (!command_len) {
 		zend_argument_must_not_be_empty_error(1);
 		RETURN_THROWS();
+	}
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC, command, command_len)) {
+		RETURN_FALSE;
 	}
 
 #ifdef PHP_WIN32

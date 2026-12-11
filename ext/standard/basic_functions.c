@@ -14,6 +14,7 @@
  */
 
 #include "php.h"
+#include "Zend/zend_suhosin.h"
 #include "php_assert.h"
 #include "php_crypt.h"
 #include "php_streams.h"
@@ -727,9 +728,15 @@ PHP_FUNCTION(getenv)
 	ZEND_PARSE_PARAMETERS_END();
 
 	if (!str) {
+		if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_READ, "*", 1)) {
+			RETURN_FALSE;
+		}
 		array_init(return_value);
 		php_load_environment_variables(return_value);
 		return;
+	}
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_READ, str, str_len)) {
+		RETURN_FALSE;
 	}
 
 	if (!local_only) {
@@ -767,6 +774,10 @@ PHP_FUNCTION(putenv)
 	if (setting_len == 0 || setting[0] == '=') {
 		zend_argument_value_error(1, "must have a valid syntax");
 		RETURN_THROWS();
+	}
+	size_t resource_len = strcspn(setting, "=");
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_WRITE, setting, resource_len)) {
+		RETURN_FALSE;
 	}
 
 	pe.putenv_string = zend_strndup(setting, setting_len);

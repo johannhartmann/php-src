@@ -553,6 +553,7 @@ AC_CHECK_FUNCS([
   getwd
   glob
   gmtime_r
+  futimens
   issetugid
   lchown
   localtime_r
@@ -563,14 +564,17 @@ AC_CHECK_FUNCS([
   memrchr
   memset_explicit
   mkstemp
+  mkdirat
   mmap
   nice
   nl_langinfo
+  openat
   poll
   pthread_jit_write_protect_np
   putenv
   reallocarray
   scandir
+  unlinkat
   sendfile
   setenv
   setitimer

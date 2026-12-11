@@ -4122,7 +4122,8 @@ PHP_METHOD(Phar, delMetadata)
 }
 /* }}} */
 
-ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar_entry_info *entry, const zend_string *path, char **error) /* {{{ */
+ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar_entry_info *entry,
+	const zend_string *path, char **error, uint64_t *expansion_bytes) /* {{{ */
 {
 	php_stream_statbuf ssb;
 	size_t len;
@@ -4142,6 +4143,10 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 	if (phar_is_magic_phar(entry->filename)) {
 		return SUCCESS;
 	}
+	if (!php_stream_is_safe_extraction_path(ZSTR_VAL(entry->filename), ZSTR_LEN(entry->filename))) {
+		spprintf(error, 4096, "Cannot extract unsafe archive path \"%s\"", ZSTR_VAL(entry->filename));
+		return FAILURE;
+	}
 	/* strip .. from path and restrict it to be under dest directory */
 	new_state.cwd = (char*)emalloc(2);
 	new_state.cwd[0] = DEFAULT_SLASH;
@@ -4159,6 +4164,9 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 	}
 	filename = new_state.cwd + 1;
 	filename_len = new_state.cwd_length - 1;
+	if (entry->is_dir && filename_len > 1 && filename[filename_len - 1] == '/') {
+		filename[--filename_len] = '\0';
+	}
 #ifdef PHP_WIN32
 	/* unixify the path back, otherwise non zip formats might be broken */
 	{
@@ -4202,7 +4210,7 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 	}
 
 	/* let see if the path already exists */
-	if (!overwrite && SUCCESS == php_stream_stat_path(fullpath, &ssb)) {
+	if (!entry->is_dir && !overwrite && SUCCESS == php_stream_stat_path(fullpath, &ssb)) {
 		spprintf(error, 4096, "Cannot extract \"%s\" to \"%s\", path already exists", ZSTR_VAL(entry->filename), fullpath);
 		efree(fullpath);
 		efree(new_state.cwd);
@@ -4220,14 +4228,29 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 
 	if (FAILURE == php_stream_stat_path(fullpath, &ssb)) {
 		if (entry->is_dir) {
-			if (!php_stream_mkdir(fullpath, entry->flags & PHAR_ENT_PERM_MASK,  PHP_STREAM_MKDIR_RECURSIVE, NULL)) {
+			bool created = true;
+			if (slash) {
+				char saved = *(char *) slash;
+				*(char *) slash = '\0';
+				created = php_stream_mkdir_safe_extraction(ZSTR_VAL(path), filename,
+					entry->flags & PHAR_ENT_PERM_MASK);
+				*(char *) slash = saved;
+			}
+			if (!created) {
 				spprintf(error, 4096, "Cannot extract \"%s\", could not create directory \"%s\"", ZSTR_VAL(entry->filename), fullpath);
 				efree(fullpath);
 				efree(new_state.cwd);
 				return FAILURE;
 			}
 		} else {
-			if (!php_stream_mkdir(fullpath, 0777,  PHP_STREAM_MKDIR_RECURSIVE, NULL)) {
+			bool created = true;
+			if (slash) {
+				char saved = *(char *) slash;
+				*(char *) slash = '\0';
+				created = php_stream_mkdir_safe_extraction(ZSTR_VAL(path), filename, 0777);
+				*(char *) slash = saved;
+			}
+			if (!created) {
 				spprintf(error, 4096, "Cannot extract \"%s\", could not create directory \"%s\"", ZSTR_VAL(entry->filename), fullpath);
 				efree(fullpath);
 				efree(new_state.cwd);
@@ -4242,15 +4265,19 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 		fullpath[ZSTR_LEN(path)] = '/';
 	}
 
+	zend_string *safe_name = zend_string_init(filename, filename_len, false);
 	filename = NULL;
 	efree(new_state.cwd);
 	/* it is a standalone directory, job done */
 	if (entry->is_dir) {
+		zend_string_release(safe_name);
 		efree(fullpath);
 		return SUCCESS;
 	}
 
-	fp = php_stream_open_wrapper(fullpath, "w+b", REPORT_ERRORS, NULL);
+	fp = php_stream_open_safe_extraction(ZSTR_VAL(path), ZSTR_VAL(safe_name),
+		entry->flags & PHAR_ENT_PERM_MASK, overwrite);
+	zend_string_release(safe_name);
 
 	if (!fp) {
 		spprintf(error, 4096, "Cannot extract \"%s\", could not open for writing \"%s\"", ZSTR_VAL(entry->filename), fullpath);
@@ -4279,21 +4306,39 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 		return FAILURE;
 	}
 
-	if (SUCCESS != php_stream_copy_to_stream_ex(phar_get_efp(entry, false), fp, entry->uncompressed_filesize, NULL)) {
+	php_stream *source = phar_get_efp(entry, false);
+	char buffer[8192];
+	uint64_t remaining = entry->uncompressed_filesize;
+	bool copy_failed = false;
+	while (remaining) {
+		size_t wanted = remaining < sizeof(buffer) ? (size_t) remaining : sizeof(buffer);
+		ssize_t got = php_stream_read(source, buffer, wanted);
+		if (got <= 0 || !zend_suhosin_expansion_charge(ZEND_SUHOSIN_EXPANSION_ARCHIVE,
+				expansion_bytes, (uint64_t) got)
+				|| php_stream_write(fp, buffer, got) != got) {
+			copy_failed = true;
+			break;
+		}
+		remaining -= got;
+	}
+	if (copy_failed) {
 		spprintf(error, 4096, "Cannot extract \"%s\" to \"%s\", copying contents failed", ZSTR_VAL(entry->filename), fullpath);
-		efree(fullpath);
 		php_stream_close(fp);
-		return FAILURE;
-	}
-
-	php_stream_close(fp);
-	mode = (mode_t) entry->flags & PHAR_ENT_PERM_MASK;
-
-	if (FAILURE == VCWD_CHMOD(fullpath, mode)) {
-		spprintf(error, 4096, "Cannot extract \"%s\" to \"%s\", setting file permissions failed", ZSTR_VAL(entry->filename), fullpath);
+		php_stream_unlink_safe_extraction(ZSTR_VAL(path), ZSTR_VAL(entry->filename));
 		efree(fullpath);
 		return FAILURE;
 	}
+
+	mode = (mode_t) entry->flags & PHAR_ENT_PERM_MASK;
+	int fd;
+	if (php_stream_cast(fp, PHP_STREAM_AS_FD, (void *) &fd, 0) == FAILURE || fchmod(fd, mode) != 0) {
+		spprintf(error, 4096, "Cannot extract \"%s\" to \"%s\", setting file permissions failed", ZSTR_VAL(entry->filename), fullpath);
+		php_stream_close(fp);
+		php_stream_unlink_safe_extraction(ZSTR_VAL(path), ZSTR_VAL(entry->filename));
+		efree(fullpath);
+		return FAILURE;
+	}
+	php_stream_close(fp);
 
 	efree(fullpath);
 	return SUCCESS;
@@ -4302,26 +4347,27 @@ ZEND_ATTRIBUTE_NONNULL static zend_result phar_extract_file(bool overwrite, phar
 
 ZEND_ATTRIBUTE_NONNULL_ARGS(1, 3, 5) static int extract_helper(const phar_archive_data *archive, zend_string *search, const zend_string *path_to, bool overwrite, char **error) { /* {{{ */
 	int extracted = 0;
+	uint64_t expansion_bytes = 0;
 	phar_entry_info *entry;
 
 	if (!search) {
 		/* nothing to match -- extract all files */
 		ZEND_HASH_MAP_FOREACH_PTR(&archive->manifest, entry) {
-			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
+			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error, &expansion_bytes)) return -1;
 			extracted++;
 		} ZEND_HASH_FOREACH_END();
 	} else if (zend_string_ends_with_literal(search, "/")) {
 		/* ends in "/" -- extract all entries having that prefix */
 		ZEND_HASH_MAP_FOREACH_PTR(&archive->manifest, entry) {
 			if (!zend_string_starts_with(entry->filename, search)) continue;
-			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
+			if (FAILURE == phar_extract_file(overwrite, entry, path_to, error, &expansion_bytes)) return -1;
 			extracted++;
 		} ZEND_HASH_FOREACH_END();
 	} else {
 		/* otherwise, looking for an exact match */
 		entry = zend_hash_find_ptr(&archive->manifest, search);
 		if (NULL == entry) return 0;
-		if (FAILURE == phar_extract_file(overwrite, entry, path_to, error)) return -1;
+		if (FAILURE == phar_extract_file(overwrite, entry, path_to, error, &expansion_bytes)) return -1;
 		return 1;
 	}
 

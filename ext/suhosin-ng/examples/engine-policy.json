@@ -4,6 +4,18 @@
   "code": {"dynamic_strings": "deny"},
   "process": {"default": "deny", "allow": []},
   "runtime_loading": {"dl": "deny", "user_stream_wrappers": "deny"},
+  "resources": {
+    "filesystem_write": "deny",
+    "network_connect": "deny",
+    "network_listen": "deny",
+    "process_exec": "deny",
+    "environment_write": "deny"
+  },
+  "expansion": {
+    "decompression_bytes": 16777216,
+    "archive_bytes": 67108864,
+    "request_bytes": 134217728
+  },
   "http_input": {"query_raw_bytes": 16384},
   "unserialize": {
     "public_call": "deny",

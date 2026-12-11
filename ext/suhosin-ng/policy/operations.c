@@ -497,6 +497,65 @@ static const char *suhosin_ng_read_loading(suhosin_ng_policy *policy, const zval
 	return NULL;
 }
 
+static const char *suhosin_ng_read_resources(suhosin_ng_policy *policy, const zval *value)
+{
+	static const char *const fields[ZEND_SUHOSIN_RESOURCE_COUNT] = {
+		[ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ] = "filesystem_read",
+		[ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE] = "filesystem_write",
+		[ZEND_SUHOSIN_RESOURCE_NETWORK_CONNECT] = "network_connect",
+		[ZEND_SUHOSIN_RESOURCE_NETWORK_LISTEN] = "network_listen",
+		[ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC] = "process_exec",
+		[ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_READ] = "environment_read",
+		[ZEND_SUHOSIN_RESOURCE_ENVIRONMENT_WRITE] = "environment_write",
+	};
+	const HashTable *object = suhosin_ng_json_object(value);
+	if (!policy->engine) {
+		return "resources requires the engine profile";
+	}
+	if (!object || !suhosin_ng_json_fields(object)) {
+		return "resources must be a nonempty object";
+	}
+	uint32_t seen = 0;
+	for (uint32_t i = 0; i < ZEND_SUHOSIN_RESOURCE_COUNT; i++) {
+		const zval *entry = zend_hash_str_find(object, fields[i], strlen(fields[i]));
+		if (!entry) {
+			continue;
+		}
+		seen++;
+		policy->resources[i] = suhosin_ng_read_action(entry);
+		if (!policy->resources[i]) {
+			return "resource settings must be allow or deny";
+		}
+	}
+	if (seen != suhosin_ng_json_fields(object)) {
+		return "unknown resources policy field";
+	}
+	policy->runtime_policy = true;
+	return NULL;
+}
+
+static const char *suhosin_ng_read_expansion(suhosin_ng_policy *policy, const zval *value)
+{
+	const HashTable *object = suhosin_ng_json_object(value);
+	uint32_t seen = 0;
+	if (!policy->engine) {
+		return "expansion requires the engine profile";
+	}
+	if (!object || !suhosin_ng_data_limit(object, "decompression_bytes",
+			&policy->expansion[ZEND_SUHOSIN_EXPANSION_DECOMPRESSION], &seen)
+			|| !suhosin_ng_data_limit(object, "archive_bytes",
+				&policy->expansion[ZEND_SUHOSIN_EXPANSION_ARCHIVE], &seen)
+			|| !suhosin_ng_data_limit(object, "request_bytes", &policy->expansion_request, &seen)) {
+		return "invalid expansion limits";
+	}
+	if (!seen || seen != suhosin_ng_json_fields(object)) {
+		return "expansion must contain only decompression_bytes, archive_bytes or request_bytes";
+	}
+	policy->runtime_policy = true;
+	policy->expansion_policy = true;
+	return NULL;
+}
+
 const char *suhosin_ng_policy_operations(suhosin_ng_policy *policy, const HashTable *document)
 {
 	/* Visit domains in a fixed order independently of JSON key order. */
@@ -507,15 +566,20 @@ const char *suhosin_ng_policy_operations(suhosin_ng_policy *policy, const HashTa
 	const zval *functions = zend_hash_str_find(document, ZEND_STRL("functions"));
 	const zval *http = zend_hash_str_find(document, ZEND_STRL("http_input"));
 	const zval *session = zend_hash_str_find(document, ZEND_STRL("session"));
+	const zval *resources = zend_hash_str_find(document, ZEND_STRL("resources"));
+	const zval *expansion = zend_hash_str_find(document, ZEND_STRL("expansion"));
 	const char *error;
 
 	if (suhosin_ng_json_fields(document) != 4 + (process != NULL) + (loading != NULL)
-			+ (unserialize != NULL) + (ini != NULL) + (functions != NULL) + (http != NULL) + (session != NULL)) {
+			+ (unserialize != NULL) + (ini != NULL) + (functions != NULL) + (http != NULL) + (session != NULL)
+			+ (resources != NULL) + (expansion != NULL)) {
 		return "unknown or missing top-level policy fields";
 	}
 	if ((process && (error = suhosin_ng_read_process(policy, process)))
 			|| (loading && (error = suhosin_ng_read_loading(policy, loading)))
 			|| (unserialize && (error = suhosin_ng_read_unserialize(policy, unserialize)))
+			|| (resources && (error = suhosin_ng_read_resources(policy, resources)))
+			|| (expansion && (error = suhosin_ng_read_expansion(policy, expansion)))
 			|| (session && (error = suhosin_ng_read_session(policy, session)))
 			|| (ini && (error = suhosin_ng_read_ini(policy, ini)))) {
 		return error;
@@ -607,6 +671,13 @@ void suhosin_ng_hash_operations(const suhosin_ng_policy *policy, PHP_SHA256_CTX 
 		suhosin_ng_hash_number(hash, policy->data.elements == UINT64_MAX ? -1 : (zend_long) policy->data.elements);
 		suhosin_ng_hash_number(hash, policy->data.forbid_objects);
 	}
+	for (uint32_t i = 0; i < ZEND_SUHOSIN_RESOURCE_COUNT; i++) {
+		suhosin_ng_hash_number(hash, policy->resources[i]);
+	}
+	for (uint32_t i = 0; i < ZEND_SUHOSIN_EXPANSION_SOURCE_COUNT; i++) {
+		suhosin_ng_hash_number(hash, policy->expansion[i] == UINT64_MAX ? -1 : (zend_long) policy->expansion[i]);
+	}
+	suhosin_ng_hash_number(hash, policy->expansion_request == UINT64_MAX ? -1 : (zend_long) policy->expansion_request);
 	for (suhosin_ng_ini_key key = 0; key < SUHOSIN_NG_RESOURCE_FIRST; key++) {
 		suhosin_ng_hash_number(hash, policy->ini[key]);
 	}

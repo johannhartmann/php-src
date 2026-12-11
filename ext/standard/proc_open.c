@@ -13,6 +13,7 @@
  */
 
 #include "php.h"
+#include "Zend/zend_suhosin.h"
 #include <ctype.h>
 #include <signal.h>
 #include "ext/standard/basic_functions.h"
@@ -1228,7 +1229,7 @@ static void efree_argv(char **argv)
 /* {{{ Execute a command, with specified files used for input/output */
 PHP_FUNCTION(proc_open)
 {
-	zend_string *command_str;
+	zend_string *command_str = NULL;
 	HashTable *command_ht;
 	HashTable *descriptorspec; /* Mandatory argument */
 	zval *pipes;               /* Mandatory argument */
@@ -1275,6 +1276,11 @@ PHP_FUNCTION(proc_open)
 		Z_PARAM_ARRAY_HT_OR_NULL(environment)
 		Z_PARAM_ARRAY_OR_NULL(other_options)
 	ZEND_PARSE_PARAMETERS_END();
+	const char *resource = command_str ? ZSTR_VAL(command_str) : "array-command";
+	size_t resource_len = command_str ? ZSTR_LEN(command_str) : sizeof("array-command") - 1;
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC, resource, resource_len)) {
+		RETURN_FALSE;
+	}
 
 	memset(&env, 0, sizeof(env));
 

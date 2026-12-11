@@ -14,6 +14,7 @@
 
 #include "php.h"
 #include "php_streams_int.h"
+#include "Zend/zend_suhosin.h"
 
 static HashTable xport_hash;
 
@@ -124,6 +125,16 @@ PHPAPI php_stream *_php_stream_xport_create(const char *name, size_t namelen, in
 		/* should never happen */
 		php_stream_wrapper_warn(NULL, context, REPORT_ERRORS,
 			WrapperNotFound, "Could not find a factory !?");
+		return NULL;
+	}
+	if ((flags & (STREAM_XPORT_CONNECT | STREAM_XPORT_CONNECT_ASYNC))
+			&& !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_NETWORK_CONNECT,
+				orig_path, strlen(orig_path))) {
+		return NULL;
+	}
+	if ((flags & (STREAM_XPORT_BIND | STREAM_XPORT_LISTEN))
+			&& !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_NETWORK_LISTEN,
+				orig_path, strlen(orig_path))) {
 		return NULL;
 	}
 

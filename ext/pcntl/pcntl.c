@@ -32,6 +32,7 @@
 #include "php_ticks.h"
 #include "zend_exceptions.h"
 #include "zend_fibers.h"
+#include "zend_suhosin.h"
 #include "main/php_main.h"
 
 #if defined(HAVE_GETPRIORITY) || defined(HAVE_SETPRIORITY) || defined(HAVE_WAIT3)
@@ -270,6 +271,11 @@ PHP_FUNCTION(pcntl_fork)
 	pid_t id;
 
 	ZEND_PARSE_PARAMETERS_NONE();
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC,
+			"pcntl_fork", sizeof("pcntl_fork") - 1)) {
+		php_error_docref(NULL, E_WARNING, "Process creation denied by security policy");
+		RETURN_LONG(-1);
+	}
 
 	id = fork();
 	if (id == -1) {
@@ -676,6 +682,11 @@ PHP_FUNCTION(pcntl_exec)
 		Z_PARAM_ARRAY(args)
 		Z_PARAM_ARRAY_HT(env_vars_ht)
 	ZEND_PARSE_PARAMETERS_END();
+
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC, path, path_len)) {
+		php_error_docref(NULL, E_WARNING, "Process execution denied by security policy");
+		RETURN_FALSE;
+	}
 
 	if (args != NULL) {
 		if (!zend_array_is_list(Z_ARRVAL_P(args))) {

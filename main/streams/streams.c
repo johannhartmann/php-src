@@ -32,6 +32,7 @@
 #include <stddef.h>
 #include <fcntl.h>
 #include "php_streams_int.h"
+#include "Zend/zend_suhosin.h"
 
 /* {{{ resource and registration code */
 /* Global wrapper hash, copied to PG(stream_wrappers) on registration of volatile wrapper */
@@ -2061,6 +2062,10 @@ PHPAPI int php_stream_mkdir(const char *path, int mode, int options, php_stream_
 	php_stream_wrapper *wrapper = NULL;
 
 	wrapper = php_stream_locate_url_wrapper(path, NULL, 0);
+	if (wrapper == &php_plain_files_wrapper && !zend_suhosin_resource_check(
+			ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE, path, strlen(path))) {
+		return 0;
+	}
 	if (!wrapper || !wrapper->wops || !wrapper->wops->stream_mkdir) {
 		return 0;
 	}
@@ -2073,6 +2078,10 @@ PHPAPI int php_stream_rmdir(const char *path, int options, php_stream_context *c
 	php_stream_wrapper *wrapper = NULL;
 
 	wrapper = php_stream_locate_url_wrapper(path, NULL, 0);
+	if (wrapper == &php_plain_files_wrapper && !zend_suhosin_resource_check(
+			ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE, path, strlen(path))) {
+		return 0;
+	}
 	if (!wrapper || !wrapper->wops || !wrapper->wops->stream_rmdir) {
 		return 0;
 	}
@@ -2088,6 +2097,10 @@ PHPAPI int php_stream_stat_path_ex(const char *path, int flags, php_stream_statb
 	memset(ssb, 0, sizeof(*ssb));
 
 	wrapper = php_stream_locate_url_wrapper(path, &path_to_open, 0);
+	if (wrapper == &php_plain_files_wrapper && !zend_suhosin_resource_check(
+			ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ, path_to_open, strlen(path_to_open))) {
+		return -1;
+	}
 	if (wrapper && wrapper->wops->url_stat) {
 		return wrapper->wops->url_stat(wrapper, path_to_open, flags, ssb, context);
 	}
@@ -2109,6 +2122,10 @@ PHPAPI php_stream *_php_stream_opendir(const char *path, int options,
 	path_to_open = path;
 
 	wrapper = php_stream_locate_url_wrapper(path, &path_to_open, options);
+	if (wrapper == &php_plain_files_wrapper && !zend_suhosin_resource_check(
+			ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ, path_to_open, strlen(path_to_open))) {
+		return NULL;
+	}
 	if (UNEXPECTED(wrapper == NULL)) {
 		php_stream_wrapper_warn_name(PHP_STREAM_ERROR_WRAPPER_DEFAULT_NAME, context, options, OpenFailed,
 			"Failed to open directory");
@@ -2194,6 +2211,16 @@ PHPAPI php_stream *_php_stream_open_wrapper_ex(const char *path, const char *mod
 		php_stream_wrapper_warn_name(PHP_STREAM_ERROR_WRAPPER_DEFAULT_NAME, context, options, OpenFailed,
 			"Failed to open stream: no suitable wrapper could be found");
 		goto cleanup_no_wrapper_name;
+	}
+	if (wrapper == &php_plain_files_wrapper) {
+		bool reads = mode[0] == 'r' || strchr(mode, '+');
+		bool writes = mode[0] != 'r' || strchr(mode, '+');
+		if ((reads && !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_FILESYSTEM_READ,
+				path_to_open, strlen(path_to_open)))
+				|| (writes && !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE,
+					path_to_open, strlen(path_to_open)))) {
+			goto cleanup_no_wrapper_name;
+		}
 	}
 	if ((options & STREAM_USE_URL) && !wrapper->is_url) {
 		php_stream_wrapper_warn(wrapper, context, options,

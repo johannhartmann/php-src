@@ -9,7 +9,8 @@ P3 adds native HTTP form and multipart budgets. On stock PHP the extension
 offers a narrower SAPI
 field and upload-event adapter. P4 adds native deserialization and checks
 built-in session formats on reads and commits. Both profiles can pin
-effective Session configuration. Release qualification is not complete.
+effective Session configuration. P5 adds Core resource mediation and
+expansion budgets. Release qualification is not complete.
 Unknown or unsupported policy settings abort startup.
 
 ## Build and load
@@ -140,6 +141,46 @@ Use the already-patched branch to select `"profile": "engine"` on PHP
 build use the `extension` profile and a module built for that PHP ABI and
 build variant.
 Requesting `engine` without both P1 and P2 is a fatal startup error.
+
+## Resource boundaries and expansion budgets
+
+The engine profile can deny Core-mediated local filesystem access, network
+connect or listen operations, process creation and execution, and environment
+access. Omitted resource classes keep PHP's normal behavior. Decisions are
+fixed at process startup; denials occur before the external operation and use
+the affected PHP function's normal failure result.
+
+```json
+"resources": {
+  "filesystem_read": "allow",
+  "filesystem_write": "deny",
+  "network_connect": "deny",
+  "network_listen": "deny",
+  "process_exec": "deny",
+  "environment_read": "allow",
+  "environment_write": "deny"
+}
+```
+
+Expansion budgets charge bytes actually produced by zlib and bzip2 stream
+filters, `bzdecompress()`, and ZIP or Phar extraction. The operation limits
+are cumulative within one decompression or extraction call. The optional
+request limit combines all charged expansion output in the request. `null`
+or an omitted field disables that limit.
+
+```json
+"expansion": {
+  "decompression_bytes": 16777216,
+  "archive_bytes": 67108864,
+  "request_bytes": 134217728
+}
+```
+
+ZIP and Phar extraction use the same Linux directory-descriptor primitive.
+Archive names must already be normalized relative paths. Absolute paths,
+`.` and `..` components are rejected, and every destination component is
+opened without following symlinks. Unsupported platforms fail these secure
+extraction operations closed.
 
 Use `functions` to select exact function or declaring implementation names:
 

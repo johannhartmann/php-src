@@ -14,7 +14,7 @@ $archive->close();
 
 $archive2 = new ZipArchive();
 $archive2->open("$dir/a.zip");
-$archive2->extractTo($dir);
+var_dump($archive2->extractTo($dir));
 $archive2->close();
 var_dump(file_exists("$dir/down2/"));
 var_dump(file_exists("../down2/"));
@@ -22,10 +22,12 @@ var_dump(file_exists("../down2/"));
 --CLEAN--
 <?php
 $dir = __DIR__."/bug70350";
-rmdir("$dir/down2");
+@rmdir("$dir/down2");
 unlink("$dir/a.zip");
 rmdir($dir);
 ?>
---EXPECT--
-bool(true)
+--EXPECTF--
+Warning: ZipArchive::extractTo(): Cannot extract unsafe archive path "../down2/" in %s on line %d
+bool(false)
+bool(false)
 bool(false)

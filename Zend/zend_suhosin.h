@@ -24,6 +24,10 @@ bool zend_suhosin_data_check(const zend_suhosin_data_context *context);
 bool zend_suhosin_data_check_measured(const zend_suhosin_data_context *context,
 	const zend_suhosin_measurement *measurement);
 void zend_suhosin_data_throw(const zend_suhosin_data_context *context);
+ZEND_API bool zend_suhosin_resource_check(zend_suhosin_resource_operation operation,
+	const char *resource, size_t resource_length);
+ZEND_API bool zend_suhosin_expansion_charge(zend_suhosin_expansion_source source,
+	uint64_t *operation_bytes, uint64_t added_bytes);
 bool zend_suhosin_http_check(const zend_suhosin_http_context *context);
 bool zend_suhosin_http_check_measured(const zend_suhosin_http_context *context,
 	const zend_suhosin_measurement *measurement);

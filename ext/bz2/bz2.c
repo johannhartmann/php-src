@@ -18,6 +18,7 @@
 
 #include "php.h"
 #include "php_bz2.h"
+#include "Zend/zend_suhosin.h"
 #include "bz2_arginfo.h"
 
 #ifdef HAVE_BZ2
@@ -541,6 +542,7 @@ PHP_FUNCTION(bzdecompress)
 	int error;
 	bool small = 0;
 	uint64_t size = 0;
+	uint64_t output_bytes = 0;
 	bz_stream bzs;
 
 	if (FAILURE == zend_parse_parameters(ZEND_NUM_ARGS(), "s|b", &source, &source_len, &small)) {
@@ -570,10 +572,22 @@ PHP_FUNCTION(bzdecompress)
 	bzs.avail_out = source_len * 2;
 	bzs.next_out = ZSTR_VAL(dest);
 
-	while ((error = BZ2_bzDecompress(&bzs)) == BZ_OK && bzs.avail_in > 0) {
+	for (;;) {
+		error = BZ2_bzDecompress(&bzs);
+		size = (((uint64_t) bzs.total_out_hi32) << 32U) + bzs.total_out_lo32;
+		if (size > output_bytes && !zend_suhosin_expansion_charge(
+				ZEND_SUHOSIN_EXPANSION_DECOMPRESSION, &output_bytes, size - output_bytes)) {
+			php_error_docref(NULL, E_WARNING, "decompression output budget exceeded");
+			zend_string_efree(dest);
+			RETVAL_LONG(BZ_MEM_ERROR);
+			BZ2_bzDecompressEnd(&bzs);
+			return;
+		}
+		if (error != BZ_OK || bzs.avail_in == 0) {
+			break;
+		}
 		/* compression is better then 2:1, need to allocate more memory */
 		bzs.avail_out = source_len;
-		size = (((uint64_t) bzs.total_out_hi32) << 32U) + bzs.total_out_lo32;
 		if (UNEXPECTED(size > SIZE_MAX)) {
 			/* no reason to continue if we're going to drop it anyway */
 			break;

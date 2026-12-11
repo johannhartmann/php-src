@@ -226,6 +226,8 @@ static zend_suhosin_http_hooks suhosin_http;
 static zend_suhosin_http_limits suhosin_http_limits;
 static zend_suhosin_data_hooks suhosin_data;
 static zend_suhosin_data_limits suhosin_data_limits;
+static zend_suhosin_resource_hooks suhosin_resources;
+static zend_suhosin_expansion_hooks suhosin_expansion;
 static bool suhosin_registration_open;
 
 static zend_result zend_suhosin_register_calls(const zend_suhosin_call_hooks *hooks,
@@ -325,6 +327,67 @@ static zend_result zend_suhosin_register_data(const zend_suhosin_data_limits *li
 	return SUCCESS;
 }
 
+static zend_result zend_suhosin_register_resources(const zend_suhosin_resource_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_resources.check || !hooks
+			|| hooks->size != sizeof(*hooks) || !hooks->check || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "resource-policy-v5", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_resources = *hooks;
+	return SUCCESS;
+}
+
+static zend_result zend_suhosin_register_expansion(const zend_suhosin_expansion_hooks *hooks,
+	const unsigned char fingerprint[ZEND_SUHOSIN_FINGERPRINT_SIZE])
+{
+	if (!suhosin_registration_open || suhosin_expansion.charge || !hooks
+			|| hooks->size != sizeof(*hooks) || !hooks->charge || !fingerprint) {
+		return FAILURE;
+	}
+	if (zend_add_system_entropy("suhosin-ng", "expansion-budgets-v5", fingerprint,
+			ZEND_SUHOSIN_FINGERPRINT_SIZE) != SUCCESS) {
+		return FAILURE;
+	}
+	suhosin_expansion = *hooks;
+	return SUCCESS;
+}
+
+ZEND_API bool zend_suhosin_resource_check(zend_suhosin_resource_operation operation,
+	const char *resource, size_t resource_length)
+{
+	if (!suhosin_resources.check) {
+		return true;
+	}
+	const zend_suhosin_resource_context context = {
+		sizeof(context), operation, resource, resource_length,
+	};
+	return suhosin_resources.check(&context) == SUCCESS;
+}
+
+ZEND_API bool zend_suhosin_expansion_charge(zend_suhosin_expansion_source source,
+	uint64_t *operation_bytes, uint64_t added_bytes)
+{
+	if (UNEXPECTED(UINT64_MAX - *operation_bytes < added_bytes)) {
+		return false;
+	}
+	uint64_t total = *operation_bytes + added_bytes;
+	if (suhosin_expansion.charge) {
+		const zend_suhosin_expansion_context context = {
+			sizeof(context), source, total, added_bytes,
+		};
+		if (suhosin_expansion.charge(&context) != SUCCESS) {
+			return false;
+		}
+	}
+	*operation_bytes = total;
+	return true;
+}
+
 const zend_suhosin_data_limits *zend_suhosin_data_policy(void)
 {
 	return suhosin_data.check ? &suhosin_data_limits : NULL;
@@ -401,6 +464,31 @@ ZEND_API const zend_suhosin_api *zend_suhosin_get_api(uint32_t version)
 		},
 		zend_suhosin_register_data,
 	};
+	static const zend_suhosin_runtime_api runtime_api = {
+		{
+			{
+				{
+					{
+						ZEND_SUHOSIN_RUNTIME_API_VERSION,
+						sizeof(zend_suhosin_runtime_api),
+						ZEND_SUHOSIN_CAP_INTERPRETER_CALLS | ZEND_SUHOSIN_CAP_JIT_CALLS
+							| ZEND_SUHOSIN_CAP_CODE_ADMISSION | ZEND_SUHOSIN_CAP_HTTP_FORM
+							| ZEND_SUHOSIN_CAP_DATA_READ | ZEND_SUHOSIN_CAP_DATA_WRITE
+							| ZEND_SUHOSIN_CAP_RESOURCE_POLICY | ZEND_SUHOSIN_CAP_EXPANSION_BUDGETS,
+						zend_suhosin_register_calls,
+					},
+					zend_suhosin_register_code,
+				},
+				zend_suhosin_register_http,
+			},
+			zend_suhosin_register_data,
+		},
+		zend_suhosin_register_resources,
+		zend_suhosin_register_expansion,
+	};
+	if (version == runtime_api.data.http.code.base.version) {
+		return &runtime_api.data.http.code.base;
+	}
 	if (version == data_api.http.code.base.version) {
 		return &data_api.http.code.base;
 	}
@@ -453,6 +541,8 @@ ZEND_API bool zend_suhosin_code_check(zend_suhosin_code_phase phase, uint32_t fl
 
 void zend_suhosin_begin_registration(void)
 {
+	suhosin_expansion = (zend_suhosin_expansion_hooks) { 0 };
+	suhosin_resources = (zend_suhosin_resource_hooks) { 0 };
 	suhosin_data = (zend_suhosin_data_hooks) { 0 };
 	suhosin_http = (zend_suhosin_http_hooks) { 0 };
 	suhosin_code = (zend_suhosin_code_hooks) { 0 };
@@ -510,6 +600,8 @@ bool zend_suhosin_check(const zend_execute_data *call, const zend_execute_data *
 
 void zend_shutdown_extensions(void)
 {
+	suhosin_expansion = (zend_suhosin_expansion_hooks) { 0 };
+	suhosin_resources = (zend_suhosin_resource_hooks) { 0 };
 	suhosin_data = (zend_suhosin_data_hooks) { 0 };
 	suhosin_http = (zend_suhosin_http_hooks) { 0 };
 	suhosin_code = (zend_suhosin_code_hooks) { 0 };

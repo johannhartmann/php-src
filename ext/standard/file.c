@@ -20,6 +20,7 @@
 /* {{{ includes */
 
 #include "php.h"
+#include "Zend/zend_suhosin.h"
 #include "main/flock_compat.h"
 #include "ext/standard/php_filestat.h"
 #include "php_open_temporary_file.h"
@@ -808,6 +809,9 @@ PHP_FUNCTION(popen)
 		Z_PARAM_PATH(command, command_len)
 		Z_PARAM_STRING(mode, mode_len)
 	ZEND_PARSE_PARAMETERS_END();
+	if (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_PROCESS_EXEC, command, command_len)) {
+		RETURN_FALSE;
+	}
 
 	posix_mode = estrndup(mode, mode_len);
 #ifndef PHP_WIN32
@@ -1283,6 +1287,12 @@ PHP_FUNCTION(rename)
 	context = php_stream_context_from_zval(zcontext, 0);
 
 	wrapper = php_stream_locate_url_wrapper(old_name, NULL, 0);
+	if (wrapper == &php_plain_files_wrapper
+			&& (!zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE, old_name, old_name_len)
+				|| !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE, new_name, new_name_len))) {
+		php_stream_error_operation_end(context);
+		RETURN_FALSE;
+	}
 
 	if (!wrapper || !wrapper->wops) {
 		php_stream_error_operation_end(context);
@@ -1326,6 +1336,11 @@ PHP_FUNCTION(unlink)
 	context = php_stream_context_from_zval(zcontext, 0);
 
 	wrapper = php_stream_locate_url_wrapper(filename, NULL, 0);
+	if (wrapper == &php_plain_files_wrapper
+			&& !zend_suhosin_resource_check(ZEND_SUHOSIN_RESOURCE_FILESYSTEM_WRITE, filename, filename_len)) {
+		php_stream_error_operation_end(context);
+		RETURN_FALSE;
+	}
 
 	if (!wrapper || !wrapper->wops) {
 		php_stream_error_operation_end(context);
