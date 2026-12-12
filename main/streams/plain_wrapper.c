@@ -39,7 +39,9 @@
 # include "win32/time.h"
 # include "win32/ioutil.h"
 # include "win32/readdir.h"
+# include <io.h>
 # include <limits.h>
+# include <winternl.h>
 #endif
 
 #ifdef __linux__
@@ -352,6 +354,12 @@ PHPAPI bool php_stream_is_safe_extraction_path(const char *relative_path, size_t
 	const char *end = relative_path + relative_path_len;
 	while (part < end) {
 		const char *slash = memchr(part, '/', end - part);
+#ifdef PHP_WIN32
+		const char *backslash = memchr(part, '\\', end - part);
+		if (!slash || (backslash && backslash < slash)) {
+			slash = backslash;
+		}
+#endif
 		size_t length = slash ? (size_t) (slash - part) : (size_t) (end - part);
 		if (!length || (length == 1 && part[0] == '.')
 				|| (length == 2 && part[0] == '.' && part[1] == '.')) {
@@ -365,103 +373,227 @@ PHPAPI bool php_stream_is_safe_extraction_path(const char *relative_path, size_t
 	return true;
 }
 
-static int php_stream_safe_extraction_parent(const char *destination, const char *relative_path,
-	int mode, const char **leaf)
+#ifdef PHP_WIN32
+typedef HANDLE php_stream_safe_dir_handle;
+# define PHP_STREAM_SAFE_INVALID_HANDLE INVALID_HANDLE_VALUE
+
+# ifndef OBJ_DONT_REPARSE
+#  define OBJ_DONT_REPARSE 0x00001000L
+# endif
+
+typedef NTSTATUS (NTAPI *php_nt_create_file_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+	PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef ULONG (WINAPI *php_rtl_ntstatus_to_dos_error_t)(NTSTATUS);
+
+static php_nt_create_file_t php_stream_nt_create_file(void)
 {
-#if defined(HAVE_OPENAT) && defined(HAVE_MKDIRAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+	static php_nt_create_file_t function;
+	static bool resolved;
+	if (!resolved) {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		function = ntdll ? (php_nt_create_file_t) GetProcAddress(ntdll, "NtCreateFile") : NULL;
+		resolved = true;
+	}
+	return function;
+}
+
+static void php_stream_nt_set_errno(NTSTATUS status)
+{
+	HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	php_rtl_ntstatus_to_dos_error_t convert = ntdll
+		? (php_rtl_ntstatus_to_dos_error_t) GetProcAddress(ntdll, "RtlNtStatusToDosError") : NULL;
+	SET_ERRNO_FROM_WIN32_CODE(convert ? convert(status) : ERROR_GEN_FAILURE);
+}
+
+static HANDLE php_stream_safe_nt_open(HANDLE parent, const char *name, size_t name_len,
+	ACCESS_MASK access, ULONG disposition, ULONG options)
+{
+	size_t wide_len;
+	wchar_t *wide = php_win32_cp_conv_any_to_w(name, name_len, &wide_len);
+	php_nt_create_file_t create_file = php_stream_nt_create_file();
+	if (!wide || !create_file || wide_len > USHRT_MAX / sizeof(wchar_t)) {
+		free(wide);
+		SET_ERRNO_FROM_WIN32_CODE(ERROR_INVALID_NAME);
+		return INVALID_HANDLE_VALUE;
+	}
+	UNICODE_STRING unicode = {
+		(USHORT) (wide_len * sizeof(wchar_t)),
+		(USHORT) (wide_len * sizeof(wchar_t)),
+		wide,
+	};
+	OBJECT_ATTRIBUTES attributes;
+	InitializeObjectAttributes(&attributes, &unicode,
+		OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, parent, NULL);
+	IO_STATUS_BLOCK status_block;
+	HANDLE handle = INVALID_HANDLE_VALUE;
+	NTSTATUS status = create_file(&handle, access | SYNCHRONIZE, &attributes, &status_block,
+		NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		disposition, options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+	free(wide);
+	if (status < 0) {
+		php_stream_nt_set_errno(status);
+		return INVALID_HANDLE_VALUE;
+	}
+	return handle;
+}
+
+static void php_stream_safe_close_dir(php_stream_safe_dir_handle handle)
+{
+	CloseHandle(handle);
+}
+#else
+typedef int php_stream_safe_dir_handle;
+# define PHP_STREAM_SAFE_INVALID_HANDLE (-1)
+
+static void php_stream_safe_close_dir(php_stream_safe_dir_handle handle)
+{
+	close(handle);
+}
+#endif
+
+static php_stream_safe_dir_handle php_stream_safe_extraction_parent(const char *destination,
+	const char *relative_path, int mode, bool create_parents, const char **leaf)
+{
 	if (!destination || !php_stream_is_safe_extraction_path(relative_path, strlen(relative_path))) {
 		errno = EINVAL;
-		return -1;
+		return PHP_STREAM_SAFE_INVALID_HANDLE;
 	}
+#ifdef PHP_WIN32
+	(void) mode;
+	wchar_t *destination_w = php_win32_ioutil_conv_any_to_w(destination,
+		PHP_WIN32_CP_IGNORE_LEN, PHP_WIN32_CP_IGNORE_LEN_P);
+	if (!destination_w) {
+		return INVALID_HANDLE_VALUE;
+	}
+	HANDLE current = CreateFileW(destination_w,
+		FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	free(destination_w);
+	if (current == INVALID_HANDLE_VALUE) {
+		SET_ERRNO_FROM_WIN32_CODE(GetLastError());
+		return INVALID_HANDLE_VALUE;
+	}
+#elif defined(HAVE_OPENAT) && defined(HAVE_MKDIRAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
 	int current = open(destination, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (current < 0) {
 		return -1;
 	}
+#else
+	(void) mode;
+	(void) create_parents;
+	(void) leaf;
+	errno = ENOTSUP;
+	return -1;
+#endif
 	const char *part = relative_path;
 	for (;;) {
 		const char *slash = strchr(part, '/');
 		size_t length = slash ? (size_t) (slash - part) : strlen(part);
 		if (!length || (length == 1 && part[0] == '.')
 				|| (length == 2 && part[0] == '.' && part[1] == '.')) {
-			close(current);
+			php_stream_safe_close_dir(current);
 			errno = EINVAL;
-			return -1;
+			return PHP_STREAM_SAFE_INVALID_HANDLE;
 		}
 		if (!slash || !slash[1]) {
 			*leaf = part;
 			return current;
 		}
 		char *component = estrndup(part, length);
+#ifdef PHP_WIN32
+		HANDLE next = php_stream_safe_nt_open(current, component, length,
+			FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE,
+			create_parents ? FILE_OPEN_IF : FILE_OPEN, FILE_DIRECTORY_FILE);
+#else
 		int next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (next < 0 && errno == ENOENT) {
+		if (next < 0 && errno == ENOENT && create_parents) {
 			if (mkdirat(current, component, mode) == 0 || errno == EEXIST) {
 				next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			}
 		}
+#endif
 		efree(component);
-		close(current);
-		if (next < 0) {
-			return -1;
+		php_stream_safe_close_dir(current);
+		if (next == PHP_STREAM_SAFE_INVALID_HANDLE) {
+			return PHP_STREAM_SAFE_INVALID_HANDLE;
 		}
 		current = next;
 		part = slash + 1;
 	}
-#else
-	(void) destination;
-	(void) relative_path;
-	(void) mode;
-	(void) leaf;
-	errno = ENOTSUP;
-	return -1;
-#endif
 }
 
 PHPAPI php_stream *php_stream_open_safe_extraction(const char *destination,
 	const char *relative_path, int mode, bool overwrite)
 {
 	const char *leaf = NULL;
-	int parent = php_stream_safe_extraction_parent(destination, relative_path, mode, &leaf);
-	if (parent < 0) {
+	php_stream_safe_dir_handle parent = php_stream_safe_extraction_parent(
+		destination, relative_path, mode, true, &leaf);
+	if (parent == PHP_STREAM_SAFE_INVALID_HANDLE) {
 		return NULL;
 	}
-#if defined(HAVE_OPENAT) && defined(O_NOFOLLOW)
+#ifdef PHP_WIN32
+	HANDLE handle = php_stream_safe_nt_open(parent, leaf, strlen(leaf),
+		GENERIC_READ | GENERIC_WRITE, overwrite ? FILE_OVERWRITE_IF : FILE_CREATE,
+		FILE_NON_DIRECTORY_FILE);
+	php_stream_safe_close_dir(parent);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return NULL;
+	}
+	int fd = _open_osfhandle((intptr_t) handle, _O_RDWR | _O_BINARY);
+	if (fd < 0) {
+		CloseHandle(handle);
+		return NULL;
+	}
+#elif defined(HAVE_OPENAT) && defined(O_NOFOLLOW)
 	int flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (overwrite ? O_TRUNC : O_EXCL);
 	int fd = openat(parent, leaf, flags, mode);
-	close(parent);
+	php_stream_safe_close_dir(parent);
 	if (fd < 0) {
 		return NULL;
 	}
+#else
+	php_stream_safe_close_dir(parent);
+	errno = ENOTSUP;
+	return NULL;
+#endif
 	php_stream *stream = php_stream_fopen_from_fd_rel(fd, "w+b", NULL, true);
 	if (!stream) {
 		close(fd);
 	}
 	return stream;
-#else
-	close(parent);
-	errno = ENOTSUP;
-	return NULL;
-#endif
 }
 
 PHPAPI bool php_stream_mkdir_safe_extraction(const char *destination,
 	const char *relative_path, int mode)
 {
 	const char *leaf = NULL;
-	int parent = php_stream_safe_extraction_parent(destination, relative_path, mode, &leaf);
-	if (parent < 0) {
+	php_stream_safe_dir_handle parent = php_stream_safe_extraction_parent(
+		destination, relative_path, mode, true, &leaf);
+	if (parent == PHP_STREAM_SAFE_INVALID_HANDLE) {
 		return false;
 	}
-#if defined(HAVE_MKDIRAT) && defined(HAVE_OPENAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+#ifdef PHP_WIN32
+	HANDLE directory = php_stream_safe_nt_open(parent, leaf, strlen(leaf),
+		FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE,
+		FILE_OPEN_IF, FILE_DIRECTORY_FILE);
+	php_stream_safe_close_dir(parent);
+	if (directory == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	CloseHandle(directory);
+	return true;
+#elif defined(HAVE_MKDIRAT) && defined(HAVE_OPENAT) && defined(O_NOFOLLOW) && defined(O_DIRECTORY)
 	bool created = mkdirat(parent, leaf, mode) == 0 || errno == EEXIST;
 	int directory = created ? openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-	close(parent);
+	php_stream_safe_close_dir(parent);
 	if (directory < 0) {
 		return false;
 	}
 	close(directory);
 	return true;
 #else
-	close(parent);
+	php_stream_safe_close_dir(parent);
 	errno = ENOTSUP;
 	return false;
 #endif
@@ -471,16 +603,32 @@ PHPAPI bool php_stream_unlink_safe_extraction(const char *destination,
 	const char *relative_path)
 {
 	const char *leaf = NULL;
-	int parent = php_stream_safe_extraction_parent(destination, relative_path, 0777, &leaf);
-	if (parent < 0) {
+	php_stream_safe_dir_handle parent = php_stream_safe_extraction_parent(
+		destination, relative_path, 0777, false, &leaf);
+	if (parent == PHP_STREAM_SAFE_INVALID_HANDLE) {
 		return false;
 	}
-#if defined(HAVE_UNLINKAT)
+#ifdef PHP_WIN32
+	HANDLE file = php_stream_safe_nt_open(parent, leaf, strlen(leaf), DELETE,
+		FILE_OPEN, FILE_NON_DIRECTORY_FILE);
+	php_stream_safe_close_dir(parent);
+	if (file == INVALID_HANDLE_VALUE) {
+		return errno == ENOENT;
+	}
+	FILE_DISPOSITION_INFO disposition = { TRUE };
+	bool removed = SetFileInformationByHandle(file, FileDispositionInfo,
+		&disposition, sizeof(disposition));
+	if (!removed) {
+		SET_ERRNO_FROM_WIN32_CODE(GetLastError());
+	}
+	CloseHandle(file);
+	return removed;
+#elif defined(HAVE_UNLINKAT)
 	bool removed = unlinkat(parent, leaf, 0) == 0 || errno == ENOENT;
-	close(parent);
+	php_stream_safe_close_dir(parent);
 	return removed;
 #else
-	close(parent);
+	php_stream_safe_close_dir(parent);
 	errno = ENOTSUP;
 	return false;
 #endif

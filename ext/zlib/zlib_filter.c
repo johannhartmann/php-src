@@ -137,6 +137,11 @@ static php_stream_filter_status_t php_zlib_inflate_filter(
 			status = inflate(&(data->strm), Z_FINISH);
 			if (data->strm.avail_out < data->outbuf_len) {
 				size_t bucketlen = data->outbuf_len - data->strm.avail_out;
+				if (!zend_suhosin_expansion_charge(ZEND_SUHOSIN_EXPANSION_DECOMPRESSION,
+						&data->output_bytes, bucketlen)) {
+					php_error_docref(NULL, E_WARNING, "decompression output budget exceeded");
+					return PSFS_ERR_FATAL;
+				}
 
 				bucket = php_stream_bucket_new(
 					stream, estrndup((char *) data->outbuf, bucketlen), bucketlen, 1, 0);

@@ -201,6 +201,13 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 		return false;
 	}
 	path_cleaned_len = strlen(path_cleaned);
+#ifdef PHP_WIN32
+	for (size_t i = 0; i < path_cleaned_len; i++) {
+		if (path_cleaned[i] == '\\') {
+			path_cleaned[i] = '/';
+		}
+	}
+#endif
 
 	if (path_cleaned_len >= MAXPATHLEN || zip_stat_index(za, idx, 0, &sb) != 0) {
 		efree(new_state.cwd);
@@ -211,6 +218,7 @@ static bool php_zip_extract_file(struct zip * za, char *dest, const char *file, 
 	if (path_cleaned_len > 1 && IS_SLASH(path_cleaned[path_cleaned_len - 1])) {
 		len = spprintf(&file_dirname_fullpath, 0, "%s/%s", dest, path_cleaned);
 		is_dir_only = 1;
+		path_cleaned[--path_cleaned_len] = '\0';
 	} else {
 		memcpy(file_dirname, path_cleaned, path_cleaned_len);
 		dir_len = zend_dirname(file_dirname, path_cleaned_len);
